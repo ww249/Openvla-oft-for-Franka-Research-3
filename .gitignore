@@ -11,3 +11,5 @@ __pycache__/
 .vscode/
 .idea/
 
+# Local camera probe outputs.
+captures/
