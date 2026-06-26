@@ -204,6 +204,19 @@ python3 robot_runtime/openpi_droid_dry_run.py \
   --save-json dryrun_logs/openpi_droid_with_franka_state.json
 ```
 
+要预览“OpenPI 第一帧 action -> 极小限幅 -> C++ 安全执行器”的命令：
+
+```bash
+python3 robot_runtime/openpi_guarded_first_action.py \
+  --camera 4 \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --robot-host 192.168.0.110 \
+  --prompt "pick up the banana"
+```
+
+默认只打印命令，不运动。真正执行必须额外加 `--execute`，并且 C++ 端仍要求手动输入 `Y`。
+
 注意：OpenPI 首次 JAX 推理可能较慢，本地 `openpi_droid_dry_run.py` 已禁用 websocket keepalive，避免首轮编译期间客户端超时断开。
 
 ## 8. 需要你补充的信息
