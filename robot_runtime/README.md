@@ -88,6 +88,20 @@ python3 robot_runtime/openpi_guarded_first_action.py \
 
 This clips the first policy action to `0.005 rad/s` by default and prints the exact `safe_controls/build/tiny_joint_velocity_vector` command. It does not move the robot unless `--execute` is added, and the C++ program still requires typing `Y`.
 
+For a short manually confirmed loop, run:
+
+```bash
+python3 robot_runtime/openpi_guarded_step_loop.py \
+  --camera 4 \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --robot-host 192.168.0.110 \
+  --prompt "pick up the block" \
+  --steps 3
+```
+
+Each step re-observes the camera and Franka state, asks the policy for a new action, clips the first action to `0.005 rad/s`, calls the C++ guarded executor, and records before/after state in `dryrun_logs/openpi_guarded_step_loop.json`.
+
 On the current local machine, `/dev/video4` is the usable external RGB view of the table and Franka. `/dev/video0` is the laptop webcam, `/dev/video2` is a grayscale/internal stream, and `/dev/video6` is not directly usable as RGB through OpenCV.
 
 The first real policy call can take long enough to trigger websocket keepalive timeouts while JAX compiles. The dry-run script disables websocket pings for this client process so a slow first inference can finish.

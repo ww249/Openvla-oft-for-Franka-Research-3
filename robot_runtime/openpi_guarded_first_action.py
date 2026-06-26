@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -44,9 +45,12 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def run_policy(args: argparse.Namespace) -> np.ndarray:
+def patch_websocket_keepalive() -> None:
     import functools
     import websockets.sync.client
+
+    if getattr(websockets.sync.client.connect, "_openpi_no_keepalive", False):
+        return
 
     original_connect = websockets.sync.client.connect
 
@@ -56,11 +60,19 @@ def run_policy(args: argparse.Namespace) -> np.ndarray:
         kwargs.setdefault("ping_timeout", None)
         return original_connect(*connect_args, **kwargs)
 
+    connect_without_keepalive._openpi_no_keepalive = True
     websockets.sync.client.connect = connect_without_keepalive
 
+
+def create_policy_client(host: str, port: int, connect_timeout: float):
+    patch_websocket_keepalive()
     from openpi_client import websocket_client_policy
 
-    wait_for_tcp_port(args.host, args.port, args.connect_timeout)
+    wait_for_tcp_port(host, port, connect_timeout)
+    return websocket_client_policy.WebsocketClientPolicy(host=host, port=port)
+
+
+def run_policy(args: argparse.Namespace) -> np.ndarray:
     franka_state = read_franka_state_once(
         args.robot_host,
         binary=args.read_state_binary,
@@ -74,21 +86,57 @@ def run_policy(args: argparse.Namespace) -> np.ndarray:
     frame = read_rgb_frame(args.camera, args.warmup)
     observation = make_observation(frame, args.prompt, joint_position=franka_state.q)
 
-    client = websocket_client_policy.WebsocketClientPolicy(host=args.host, port=args.port)
+    client = create_policy_client(args.host, args.port, args.connect_timeout)
     print("server metadata:", client.get_server_metadata())
     result = client.infer(observation)
     return np.asarray(result["actions"])
 
 
 def build_executor_command(args: argparse.Namespace, dq: list[float]) -> list[str]:
-    if not args.executor.exists():
-        raise FileNotFoundError(f"executor not found: {args.executor}")
+    return build_executor_command_values(
+        executor=args.executor,
+        robot_host=args.robot_host,
+        dq=dq,
+        duration=args.duration,
+    )
+
+
+def build_executor_command_values(
+    *,
+    executor: Path,
+    robot_host: str,
+    dq: list[float],
+    duration: float,
+) -> list[str]:
+    if not executor.exists():
+        raise FileNotFoundError(f"executor not found: {executor}")
     return [
-        str(args.executor),
-        args.robot_host,
+        str(executor),
+        robot_host,
         *[f"{value:.9f}" for value in dq],
-        f"{args.duration:.3f}",
+        f"{duration:.3f}",
     ]
+
+
+def make_guarded_step_payload(
+    *,
+    step_index: int,
+    prompt: str,
+    q_before: list[float],
+    action_summary: dict[str, Any],
+    command: list[str],
+    q_after: list[float] | None = None,
+    executor_returncode: int | None = None,
+) -> dict[str, Any]:
+    return {
+        "step_index": step_index,
+        "prompt": prompt,
+        "q_before": q_before,
+        "action_summary": action_summary,
+        "executor_command": command,
+        "executor_returncode": executor_returncode,
+        "q_after": q_after,
+    }
 
 
 def main() -> None:
