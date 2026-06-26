@@ -8,9 +8,17 @@ from __future__ import annotations
 
 import argparse
 import functools
+import json
+import socket
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlparse
 
 import cv2
 import numpy as np
+
+from action_safety import summarize_droid_actions
 
 
 def parse_args() -> argparse.Namespace:
@@ -21,6 +29,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--prompt", required=True)
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--no-policy", action="store_true", help="Only capture and build the observation.")
+    parser.add_argument(
+        "--max-abs-joint-velocity",
+        type=float,
+        default=0.03,
+        help="Dry-run safety preview joint velocity clip, in rad/s.",
+    )
+    parser.add_argument(
+        "--gripper-threshold",
+        type=float,
+        default=0.5,
+        help="Dry-run gripper binarization threshold.",
+    )
+    parser.add_argument(
+        "--connect-timeout",
+        type=float,
+        default=10.0,
+        help="Seconds to wait for the policy websocket port before failing.",
+    )
+    parser.add_argument("--save-json", type=Path, help="Write dry-run metadata and action summary.")
+    parser.add_argument("--save-raw-actions", action="store_true", help="Include raw policy actions in --save-json.")
+    parser.add_argument("--print-actions", action="store_true", help="Print the full raw action chunk.")
     return parser.parse_args()
 
 
@@ -58,9 +87,37 @@ def make_observation(exterior_rgb: np.ndarray, prompt: str) -> dict:
     }
 
 
+def wait_for_tcp_port(host: str, port: int | None, timeout_seconds: float) -> None:
+    if port is None:
+        return
+    tcp_host = urlparse(host).hostname if host.startswith("ws") else host
+    if tcp_host is None:
+        raise ValueError(f"could not parse host {host!r}")
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    last_error = None
+    while True:
+        try:
+            with socket.create_connection((tcp_host, port), timeout=1.0):
+                return
+        except OSError as exc:
+            last_error = exc
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"policy server is not reachable at {tcp_host}:{port} "
+                    f"after {timeout_seconds:.1f}s"
+                ) from last_error
+            time.sleep(0.5)
+
+
 def main() -> None:
     args = parse_args()
+    if not args.no_policy:
+        try:
+            wait_for_tcp_port(args.host, args.port, args.connect_timeout)
+        except TimeoutError as exc:
+            raise SystemExit(str(exc)) from exc
     frame = read_rgb_frame(args.camera, args.warmup)
+    timestamp = datetime.now(timezone.utc).isoformat()
     if args.no_policy:
         resized = cv2.resize(frame, (224, 224), interpolation=cv2.INTER_AREA)
         print(
@@ -85,12 +142,58 @@ def main() -> None:
 
     observation = make_observation(frame, args.prompt)
     client = websocket_client_policy.WebsocketClientPolicy(host=args.host, port=args.port)
-    print("server metadata:", client.get_server_metadata())
+    server_metadata = client.get_server_metadata()
+    print("server metadata:", server_metadata)
     result = client.infer(observation)
     actions = np.asarray(result["actions"])
+    summary = summarize_droid_actions(
+        actions,
+        max_abs_joint_velocity=args.max_abs_joint_velocity,
+        gripper_threshold=args.gripper_threshold,
+    )
+    print_action_summary(summary)
+    if args.print_actions:
+        print("raw actions:")
+        print(actions)
+    if args.save_json:
+        payload = {
+            "timestamp_utc": timestamp,
+            "camera": args.camera,
+            "host": args.host,
+            "port": args.port,
+            "prompt": args.prompt,
+            "server_metadata": server_metadata,
+            "action_summary": summary,
+        }
+        if args.save_raw_actions:
+            payload["raw_actions"] = actions.astype(float).tolist()
+        args.save_json.parent.mkdir(parents=True, exist_ok=True)
+        args.save_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        print(f"saved json: {args.save_json}")
+
+
+def print_action_summary(summary: dict) -> None:
+    safe_preview = summary["safe_preview"]
     print(
-        f"actions.shape={actions.shape} "
-        f"min={actions.min():.6f} max={actions.max():.6f} mean={actions.mean():.6f}"
+        f"actions.shape={tuple(summary['shape'])} "
+        f"min={summary['raw_min']:.6f} "
+        f"max={summary['raw_max']:.6f} "
+        f"mean={summary['raw_mean']:.6f}"
+    )
+    print(
+        f"joint_velocity raw range=[{summary['joint_velocity_min']:.6f}, "
+        f"{summary['joint_velocity_max']:.6f}] "
+        f"absmax={summary['joint_velocity_absmax']:.6f}"
+    )
+    print(
+        f"gripper raw range=[{summary['gripper_min']:.6f}, "
+        f"{summary['gripper_max']:.6f}] "
+        f"binary_open_count={summary['gripper_binary_open_count']}"
+    )
+    print(
+        "safe first action preview: "
+        f"joint_velocity={safe_preview['first_clipped_joint_velocity']} "
+        f"gripper_binary={safe_preview['first_binary_gripper']}"
     )
 
 

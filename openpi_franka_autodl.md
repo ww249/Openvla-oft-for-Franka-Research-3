@@ -175,6 +175,23 @@ robot_runtime/
 -> actions.shape=(15, 8)
 ```
 
+其中 DROID action 的含义按 OpenPI 官方实现理解为：
+
+- 前 7 维：DROID joint velocity 风格动作。
+- 第 8 维：夹爪信号。
+- 当前 `robot_runtime/openpi_droid_dry_run.py` 只做解析、统计、夹爪二值化和很小限幅的预览，不会控制 Franka。
+
+可以保存一次 dry-run JSON 记录：
+
+```bash
+python3 robot_runtime/openpi_droid_dry_run.py \
+  --camera 4 \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --prompt "pick up the banana" \
+  --save-json dryrun_logs/openpi_droid_last.json
+```
+
 注意：OpenPI 首次 JAX 推理可能较慢，本地 `openpi_droid_dry_run.py` 已禁用 websocket keepalive，避免首轮编译期间客户端超时断开。
 
 ## 8. 需要你补充的信息

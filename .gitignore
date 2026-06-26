@@ -13,3 +13,6 @@ __pycache__/
 
 # Local camera probe outputs.
 captures/
+
+# Local dry-run logs.
+dryrun_logs/
