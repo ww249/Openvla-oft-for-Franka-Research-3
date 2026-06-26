@@ -1,0 +1,13 @@
+# Third-party source and build artifacts.
+franka/
+
+# Local build outputs.
+safe_controls/build/
+
+# Python/cache/editor noise.
+__pycache__/
+*.pyc
+.cache/
+.vscode/
+.idea/
+
