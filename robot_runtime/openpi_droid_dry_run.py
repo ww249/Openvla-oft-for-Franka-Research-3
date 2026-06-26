@@ -19,6 +19,7 @@ import cv2
 import numpy as np
 
 from action_safety import summarize_droid_actions
+from franka_state import DEFAULT_READ_STATE_BINARY, read_franka_state_once
 
 
 def parse_args() -> argparse.Namespace:
@@ -29,6 +30,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--prompt", required=True)
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--no-policy", action="store_true", help="Only capture and build the observation.")
+    parser.add_argument(
+        "--robot-host",
+        help="Read one Franka state frame from this host and use its q in the observation.",
+    )
+    parser.add_argument(
+        "--read-state-binary",
+        type=Path,
+        default=DEFAULT_READ_STATE_BINARY,
+        help="Path to safe_controls/build/read_state_once.",
+    )
+    parser.add_argument(
+        "--robot-state-timeout",
+        type=float,
+        default=5.0,
+        help="Seconds to wait for read_state_once.",
+    )
     parser.add_argument(
         "--max-abs-joint-velocity",
         type=float,
@@ -67,7 +84,13 @@ def read_rgb_frame(camera_index: int, warmup: int) -> np.ndarray:
     return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
 
-def make_observation(exterior_rgb: np.ndarray, prompt: str) -> dict:
+def make_observation(
+    exterior_rgb: np.ndarray,
+    prompt: str,
+    *,
+    joint_position: np.ndarray | None = None,
+    gripper_position: np.ndarray | None = None,
+) -> dict:
     from openpi_client import image_tools
 
     exterior = image_tools.convert_to_uint8(
@@ -81,8 +104,16 @@ def make_observation(exterior_rgb: np.ndarray, prompt: str) -> dict:
     return {
         "observation/exterior_image_1_left": exterior,
         "observation/wrist_image_left": wrist,
-        "observation/joint_position": np.zeros(7, dtype=np.float32),
-        "observation/gripper_position": np.zeros(1, dtype=np.float32),
+        "observation/joint_position": (
+            np.zeros(7, dtype=np.float32)
+            if joint_position is None
+            else np.asarray(joint_position, dtype=np.float32)
+        ),
+        "observation/gripper_position": (
+            np.zeros(1, dtype=np.float32)
+            if gripper_position is None
+            else np.asarray(gripper_position, dtype=np.float32)
+        ),
         "prompt": prompt,
     }
 
@@ -116,6 +147,21 @@ def main() -> None:
             wait_for_tcp_port(args.host, args.port, args.connect_timeout)
         except TimeoutError as exc:
             raise SystemExit(str(exc)) from exc
+    franka_state = None
+    if args.robot_host:
+        try:
+            franka_state = read_franka_state_once(
+                args.robot_host,
+                binary=args.read_state_binary,
+                timeout_seconds=args.robot_state_timeout,
+            )
+        except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+            raise SystemExit(str(exc)) from exc
+        print(
+            "franka state: "
+            f"robot_mode={franka_state.robot_mode} "
+            f"q={franka_state.q.astype(float).tolist()}"
+        )
     frame = read_rgb_frame(args.camera, args.warmup)
     timestamp = datetime.now(timezone.utc).isoformat()
     if args.no_policy:
@@ -140,7 +186,11 @@ def main() -> None:
 
     from openpi_client import websocket_client_policy
 
-    observation = make_observation(frame, args.prompt)
+    observation = make_observation(
+        frame,
+        args.prompt,
+        joint_position=None if franka_state is None else franka_state.q,
+    )
     client = websocket_client_policy.WebsocketClientPolicy(host=args.host, port=args.port)
     server_metadata = client.get_server_metadata()
     print("server metadata:", server_metadata)
@@ -163,6 +213,14 @@ def main() -> None:
             "port": args.port,
             "prompt": args.prompt,
             "server_metadata": server_metadata,
+            "franka_state": None
+            if franka_state is None
+            else {
+                "robot_mode": franka_state.robot_mode,
+                "q": franka_state.q.astype(float).tolist(),
+                "current_errors": franka_state.current_errors,
+                "last_motion_errors": franka_state.last_motion_errors,
+            },
             "action_summary": summary,
         }
         if args.save_raw_actions:

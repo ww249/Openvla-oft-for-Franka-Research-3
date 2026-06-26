@@ -192,6 +192,18 @@ python3 robot_runtime/openpi_droid_dry_run.py \
   --save-json dryrun_logs/openpi_droid_last.json
 ```
 
+如果 Franka 已开机、Desk Ready 且 FCI 可读，可以把真实关节角加入 observation，但仍然不执行动作：
+
+```bash
+python3 robot_runtime/openpi_droid_dry_run.py \
+  --camera 4 \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --robot-host 192.168.0.110 \
+  --prompt "pick up the banana" \
+  --save-json dryrun_logs/openpi_droid_with_franka_state.json
+```
+
 注意：OpenPI 首次 JAX 推理可能较慢，本地 `openpi_droid_dry_run.py` 已禁用 websocket keepalive，避免首轮编译期间客户端超时断开。
 
 ## 8. 需要你补充的信息

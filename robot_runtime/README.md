@@ -59,6 +59,20 @@ The script sends camera pixels plus zero joint/gripper placeholders and prints t
 
 For DROID checkpoints, OpenPI returns an action chunk shaped like `(H, 8)`. The first 7 values are DROID joint-velocity style commands, and the final value is the gripper signal. The dry-run client clips the preview to `--max-abs-joint-velocity 0.03` by default and binarizes the gripper with `--gripper-threshold 0.5`; this is only for inspection, not robot control.
 
+To include real Franka joint positions in the observation while still doing no control:
+
+```bash
+python3 robot_runtime/openpi_droid_dry_run.py \
+  --camera 4 \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --robot-host 192.168.0.110 \
+  --prompt "pick up the block" \
+  --save-json dryrun_logs/openpi_droid_with_franka_state.json
+```
+
+This calls `safe_controls/build/read_state_once` once and fails if the robot is unreachable or not ready. It never starts a Franka control loop.
+
 On the current local machine, `/dev/video4` is the usable external RGB view of the table and Franka. `/dev/video0` is the laptop webcam, `/dev/video2` is a grayscale/internal stream, and `/dev/video6` is not directly usable as RGB through OpenCV.
 
 The first real policy call can take long enough to trigger websocket keepalive timeouts while JAX compiles. The dry-run script disables websocket pings for this client process so a slow first inference can finish.
