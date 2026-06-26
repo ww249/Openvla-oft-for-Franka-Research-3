@@ -165,6 +165,18 @@ robot_runtime/
 | `/dev/video4` | 1280x720 RGB | 推荐作为外部相机输入 |
 | `/dev/video6` | 1024x512 特殊/深度流 | OpenCV 直接读取不可作为 RGB 输入 |
 
+已完成一次真实 dry-run：
+
+```text
+本地 /dev/video4 图像
+-> SSH tunnel
+-> AutoDL 127.0.0.1:8000
+-> pi05_droid policy server
+-> actions.shape=(15, 8)
+```
+
+注意：OpenPI 首次 JAX 推理可能较慢，本地 `openpi_droid_dry_run.py` 已禁用 websocket keepalive，避免首轮编译期间客户端超时断开。
+
 ## 8. 需要你补充的信息
 
 继续做到真实联调时，需要这些信息：

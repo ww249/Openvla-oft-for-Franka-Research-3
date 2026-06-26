@@ -57,3 +57,5 @@ python3 robot_runtime/openpi_droid_dry_run.py \
 The script sends camera pixels plus zero joint/gripper placeholders and prints the returned action shape. It intentionally does not execute actions.
 
 On the current local machine, `/dev/video4` is the usable external RGB view of the table and Franka. `/dev/video0` is the laptop webcam, `/dev/video2` is a grayscale/internal stream, and `/dev/video6` is not directly usable as RGB through OpenCV.
+
+The first real policy call can take long enough to trigger websocket keepalive timeouts while JAX compiles. The dry-run script disables websocket pings for this client process so a slow first inference can finish.

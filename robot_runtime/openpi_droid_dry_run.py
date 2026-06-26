@@ -7,6 +7,7 @@ This is a dry run: it never sends commands to Franka.
 from __future__ import annotations
 
 import argparse
+import functools
 
 import cv2
 import numpy as np
@@ -67,6 +68,18 @@ def main() -> None:
             f"preview observation image shape={resized.shape} prompt={args.prompt!r}"
         )
         return
+
+    import websockets.sync.client
+
+    original_connect = websockets.sync.client.connect
+
+    @functools.wraps(original_connect)
+    def connect_without_keepalive(*args, **kwargs):
+        kwargs.setdefault("ping_interval", None)
+        kwargs.setdefault("ping_timeout", None)
+        return original_connect(*args, **kwargs)
+
+    websockets.sync.client.connect = connect_without_keepalive
 
     from openpi_client import websocket_client_policy
 
