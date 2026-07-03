@@ -16,3 +16,11 @@ captures/
 
 # Local dry-run logs.
 dryrun_logs/
+
+# ROS2 workspace generated outputs.
+ros2_ws/build/
+ros2_ws/install/
+ros2_ws/log/
+
+# Local collected datasets.
+datasets/

@@ -170,6 +170,19 @@ def main() -> None:
             f"captured frame shape={frame.shape} dtype={frame.dtype}; "
             f"preview observation image shape={resized.shape} prompt={args.prompt!r}"
         )
+        if args.save_json:
+            payload = {
+                "timestamp_utc": timestamp,
+                "camera": args.camera,
+                "prompt": args.prompt,
+                "no_policy": True,
+                "frame_shape": list(frame.shape),
+                "preview_observation_image_shape": list(resized.shape),
+                "franka_state": franka_state_payload(franka_state),
+            }
+            args.save_json.parent.mkdir(parents=True, exist_ok=True)
+            args.save_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            print(f"saved json: {args.save_json}")
         return
 
     import websockets.sync.client
@@ -213,14 +226,7 @@ def main() -> None:
             "port": args.port,
             "prompt": args.prompt,
             "server_metadata": server_metadata,
-            "franka_state": None
-            if franka_state is None
-            else {
-                "robot_mode": franka_state.robot_mode,
-                "q": franka_state.q.astype(float).tolist(),
-                "current_errors": franka_state.current_errors,
-                "last_motion_errors": franka_state.last_motion_errors,
-            },
+            "franka_state": franka_state_payload(franka_state),
             "action_summary": summary,
         }
         if args.save_raw_actions:
@@ -228,6 +234,17 @@ def main() -> None:
         args.save_json.parent.mkdir(parents=True, exist_ok=True)
         args.save_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         print(f"saved json: {args.save_json}")
+
+
+def franka_state_payload(franka_state):
+    if franka_state is None:
+        return None
+    return {
+        "robot_mode": franka_state.robot_mode,
+        "q": franka_state.q.astype(float).tolist(),
+        "current_errors": franka_state.current_errors,
+        "last_motion_errors": franka_state.last_motion_errors,
+    }
 
 
 def print_action_summary(summary: dict) -> None:

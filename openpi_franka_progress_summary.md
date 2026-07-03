@@ -387,8 +387,233 @@ safe_controls/tiny_gripper_move.cpp
 
 ## 建议下一步
 
-1. 增加 Franka Hand 只读状态工具。
-2. 增加 Franka Hand 极小开合测试工具。
-3. 确认是否安装 wrist camera。
-4. 继续用 `openpi_guarded_step_loop.py` 做少量人工确认测试，但不要扩大速度。
-5. 如果要做抓取任务，先固定场景、固定物体、固定 prompt，收集多次 JSON 日志后再判断动作趋势。
+## 2026-07-03 接续更新
+
+已新增并编译通过 Franka Hand 工具：
+
+```text
+safe_controls/build/read_gripper_once
+safe_controls/build/tiny_gripper_move
+```
+
+已完成只读实机检查：
+
+```text
+robot_mode: "Idle"
+current_errors: []
+last_motion_errors: []
+gripper width: 0.0781204 m
+gripper max_width: 0.07902 m
+gripper is_grasped: false
+```
+
+已重新探测相机：
+
+```text
+/dev/video4: OK 1280x720 RGB
+```
+
+已新增并实机验证 FCI 直连键盘控制：
+
+```text
+safe_controls/build/keyboard_joint_pulse
+```
+
+当前版本是 hold-to-move：按住 `j/l` 时按当前选中关节输出速度，超过 watchdog
+未收到重复按键后自动归零。默认：
+
+```text
+velocity: 0.03 rad/s
+watchdog: 120 ms
+```
+
+初版极小脉冲测试内容：
+
+```text
+selected joint 1
+l: positive pulse, 0.005 rad/s for 0.2 s
+q_before[0]: 1.56631
+q_after[0]: 1.56723
+current_errors: []
+last_motion_errors: []
+```
+
+已新增并实机验证 FCI 直连末端笛卡尔速度键盘控制：
+
+```text
+safe_controls/build/keyboard_cartesian_velocity
+```
+
+默认：
+
+```text
+linear velocity: 0.06 m/s
+watchdog: 120 ms
+keys: w/s = +/-X, a/d = +/-Y, r/f = +/-Z
+orientation velocity: 0
+```
+
+短测内容：
+
+```text
+r: +Z up
+z_before: 0.278072 m
+z_after: 0.283448 m
+current_errors: []
+last_motion_errors: []
+```
+
+已把 Franka Hand 控制并入 `keyboard_cartesian_velocity`：
+
+```text
+[: close gripper by 5 mm
+]: open gripper by 5 mm
+g: grasp object and hold
+o: fully open gripper
+speed: 0.04 m/s
+```
+
+实机测试：
+
+```text
+close: width 0.078121 -> 0.0733451 m, reached=true
+open:  width 0.0731225 -> 0.0779332 m, reached=true
+final width: 0.0781204 m
+current_errors: []
+last_motion_errors: []
+```
+
+已按用户要求修正 `g` 抓取判定。当前默认：
+
+```text
+grasp closes toward: 0 m
+success rule: final gripper width > 0.01 m
+failure rule: final gripper width <= 0.01 m, then open to max_width
+force: 30 N
+```
+
+实机测试：
+
+```text
+sdk_grasped=true
+width_rule_grasped=true
+width 0.0788105 -> 0.0231856 m
+final width: 0.0231876 m
+is_grasped=true
+```
+
+新增搬运容灾设计：
+
+```text
+optional payload mass arg: keyboard_cartesian_velocity <host> <velocity> <watchdog_ms> <payload_mass_kg>
+example: safe_controls/build/keyboard_cartesian_velocity 192.168.0.110 0.06 120 0.2
+carry mode: successful g scales manual Cartesian velocity to 50%
+t: safe lift +Z by 0.05 m at 0.025 m/s
+successful g: automatically requests the same 0.05 m safe lift
+safe lift settle: ignore manual translation, command zero velocity, wait 0.35 s
+safe lift joint-limit guard: refuse lift if any joint is within 0.08 rad of limit
+control exception: print state and attempt automaticErrorRecovery()
+q exit: stop Cartesian control, open gripper to max_width, then exit
+diagonal motion: independent X/Y/Z key watchdogs, normalized combined velocity
+latched multi-axis mode: m toggles, space stops translation
+```
+
+新增 evdev 真正按下/松开输入模式：
+
+```text
+sudo safe_controls/build/keyboard_cartesian_velocity 192.168.0.110 0.06 120 0.2
+default input device: /dev/input/by-path/platform-i8042-serio-0-event-kbd
+behavior: w/a/s/d/r/f key-down sets axis, key-up clears axis
+result: multiple keys can be held together, releasing all keys stops immediately
+```
+
+`keyboard_cartesian_velocity` now defaults to evdev input. Passing `none` as the
+fifth argument forces terminal fallback.
+
+当前用户 `ww` 不在 `input` 组，普通权限下不可读 `/dev/input/event3`，所以 evdev
+模式需要 `sudo` 或把用户加入 `input` 组后重新登录。
+
+已实机验证 `t` 自动上提：
+
+```text
+safe lift started from z=0.129929 m
+safe lift finished, dz=0.0300297 m
+final z=0.160936 m
+current_errors: []
+last_motion_errors: []
+```
+
+已实机验证 `q` 退出自动松爪：
+
+```text
+Opening gripper before exit.
+open command width 0.0738172 -> 0.0788079 m, reached=true, is_grasped=false
+final gripper width: 0.0788138 m
+```
+
+已实机验证斜向移动：
+
+```text
+input: alternating w+d key repeats
+start O_T_EE: [0.198533, 0.453469, 0.184611]
+final O_T_EE: [0.203496, 0.448465, 0.184579]
+current_errors: []
+last_motion_errors: []
+```
+
+普通终端通常只 repeat 最后一个按住的普通键，因此新增锁存多轴模式来稳定组合速度：
+
+```text
+m: toggle latched multi-axis mode
+w then d: X/Y diagonal motion stays active
+space: stop translation
+q: open gripper and quit
+```
+
+已实机验证锁存斜向移动：
+
+```text
+input: m, w, d, wait, space, q
+start O_T_EE: [0.0343188, 0.518094, 0.164547]
+final O_T_EE: [0.214275, 0.338135, 0.16447]
+current_errors: []
+last_motion_errors: []
+```
+
+修复 `q` 在锁存运动中直接退出导致的 libfranka discontinuity：
+
+```text
+previous error:
+cartesian_motion_generator_velocity_discontinuity
+cartesian_motion_generator_acceleration_discontinuity
+
+fix:
+q sets target velocity to zero, ramps command to zero using acceleration limit,
+then returns MotionFinished.
+```
+
+已实机复测：
+
+```text
+input: m, w, d, q while moving
+exit code: 0
+robot_mode: "Idle"
+current_errors: []
+last_motion_errors: []
+```
+
+本地相机 + Franka q 的 `--no-policy` dry-run 已跑通，并保存：
+
+```text
+dryrun_logs/openpi_droid_current_no_policy.json
+```
+
+当前阻塞：`127.0.0.1:8000` policy server 不可达。需要重新启动 AutoDL policy
+server 或 SSH tunnel 后，才能继续 OpenPI policy 推理和 guarded step loop。
+
+下一步：
+
+1. 重新建立 AutoDL/OpenPI policy server 到本机 `127.0.0.1:8000` 的连接。
+2. 将外置相机重新摆位，让夹爪、目标物和主要操作区域进入 `/dev/video4` 中央视野。
+3. 在人工确认安全后，运行 `tiny_gripper_move` 做 2 mm 关闭/打开测试。
+4. policy server 恢复后，先 dry-run，再继续 `openpi_guarded_step_loop.py` 的人工确认短闭环。
