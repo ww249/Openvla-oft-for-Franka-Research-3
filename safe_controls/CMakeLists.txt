@@ -24,6 +24,7 @@ foreach(target
     tiny_joint_position
     keyboard_joint_pulse
     keyboard_cartesian_velocity
+    reset_to_default_pose
     tiny_joint_velocity_vector
     tiny_gripper_move)
   add_executable(${target} "src/${target}.cpp")

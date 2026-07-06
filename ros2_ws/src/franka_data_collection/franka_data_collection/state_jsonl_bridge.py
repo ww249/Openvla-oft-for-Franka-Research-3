@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+import argparse
+import json
+from pathlib import Path
+
+import rclpy
+from rclpy.node import Node
+from sensor_msgs.msg import JointState
+from std_msgs.msg import String
+
+
+class StateJsonlBridge(Node):
+    def __init__(self, args: argparse.Namespace) -> None:
+        super().__init__("state_jsonl_bridge")
+        self.path = args.state_jsonl.expanduser().resolve()
+        self.offset = 0
+        self.joint_names = [f"fr3_joint{i}" for i in range(1, 8)]
+        self.action_pub = self.create_publisher(String, args.action_topic, 10)
+        self.robot_pub = self.create_publisher(String, args.robot_state_topic, 10)
+        self.gripper_pub = self.create_publisher(String, args.gripper_state_topic, 10)
+        self.joint_pub = self.create_publisher(JointState, args.joint_state_topic, 10)
+        self.timer = self.create_timer(1.0 / args.publish_rate_hz, self.publish_new_rows)
+        self.get_logger().info(f"bridging state JSONL: {self.path}")
+
+    def read_new_rows(self) -> list[dict]:
+        if not self.path.exists():
+            return []
+        rows = []
+        try:
+            current_size = self.path.stat().st_size
+            if current_size < self.offset:
+                self.offset = 0
+            with self.path.open("r", encoding="utf-8") as stream:
+                stream.seek(self.offset)
+                for line in stream:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rows.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        continue
+                self.offset = stream.tell()
+        except OSError as exc:
+            self.get_logger().warning(f"failed to read {self.path}: {exc}")
+        return rows
+
+    def publish_new_rows(self) -> None:
+        for row in self.read_new_rows():
+            stamp = self.get_clock().now().to_msg()
+            q = [float(value) for value in row.get("q", [])]
+            dq = [float(value) for value in row.get("dq", [])]
+            command = [float(value) for value in row.get("cartesian_velocity_command", [])]
+
+            if q:
+                joint = JointState()
+                joint.header.stamp = stamp
+                joint.name = self.joint_names[: len(q)]
+                joint.position = q
+                joint.velocity = dq if len(dq) == len(q) else [0.0] * len(q)
+                self.joint_pub.publish(joint)
+
+            robot_payload = {
+                "stamp": row.get("stamp"),
+                "q": q,
+                "dq": dq,
+                "O_T_EE": row.get("O_T_EE", []),
+                "source": "safe_controls_state_jsonl",
+            }
+            robot_msg = String()
+            robot_msg.data = json.dumps(robot_payload, separators=(",", ":"))
+            self.robot_pub.publish(robot_msg)
+
+            gripper_payload = {
+                "stamp": row.get("stamp"),
+                "width": float(row.get("gripper_width", 0.0)),
+                "is_grasped": bool(row.get("gripper_is_grasped", False)),
+                "carrying_object": bool(row.get("carrying_object", False)),
+                "source": "safe_controls_state_jsonl",
+            }
+            gripper_msg = String()
+            gripper_msg.data = json.dumps(gripper_payload, separators=(",", ":"))
+            self.gripper_pub.publish(gripper_msg)
+
+            action_msg = String()
+            action_msg.data = json.dumps(
+                {
+                    "stamp": row.get("stamp"),
+                    "action": command,
+                    "cartesian_velocity": command,
+                    "gripper_width": gripper_payload["width"],
+                    "gripper_is_grasped": gripper_payload["is_grasped"],
+                    "source": "safe_controls_state_jsonl",
+                },
+                separators=(",", ":"),
+            )
+            self.action_pub.publish(action_msg)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--state-jsonl",
+        type=Path,
+        default=Path("datasets/live/franka_fci_state.jsonl"),
+        help="JSONL file written by safe_controls/keyboard_cartesian_velocity.",
+    )
+    parser.add_argument("--publish-rate-hz", type=float, default=50.0)
+    parser.add_argument("--joint-state-topic", default="/joint_states")
+    parser.add_argument("--action-topic", default="/teleop/action_json")
+    parser.add_argument("--robot-state-topic", default="/franka/robot_state_json")
+    parser.add_argument("--gripper-state-topic", default="/franka/gripper_state_json")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    rclpy.init()
+    node = StateJsonlBridge(args)
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

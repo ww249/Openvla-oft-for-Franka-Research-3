@@ -9,6 +9,7 @@ setup(
     data_files=[
         ("share/ament_index/resource_index/packages", [f"resource/{package_name}"]),
         (f"share/{package_name}", ["package.xml"]),
+        (f"share/{package_name}/launch", ["launch/franka_keyboard_teleop.launch.py"]),
     ],
     install_requires=["setuptools"],
     zip_safe=True,
@@ -18,8 +19,12 @@ setup(
     license="MIT",
     entry_points={
         "console_scripts": [
+            "franka_keyboard_teleop = franka_data_collection.keyboard_cartesian_teleop:main",
+            "keyboard_cartesian_teleop = franka_data_collection.keyboard_cartesian_teleop:main",
             "keyboard_joint_teleop = franka_data_collection.keyboard_joint_teleop:main",
             "episode_bag_recorder = franka_data_collection.episode_bag_recorder:main",
+            "opencv_camera_publisher = franka_data_collection.opencv_camera_publisher:main",
+            "state_jsonl_bridge = franka_data_collection.state_jsonl_bridge:main",
         ],
     },
 )

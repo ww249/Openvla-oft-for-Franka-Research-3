@@ -5,6 +5,7 @@
 #include <chrono>
 #include <exception>
 #include <cmath>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -28,7 +29,10 @@ namespace {
 
 constexpr double kDefaultLinearVelocity = 0.06;
 constexpr double kMaxLinearVelocity = 0.15;
-constexpr double kMaxLinearAcceleration = 0.4;
+constexpr double kMaxLinearAcceleration = 0.35;
+constexpr double kDefaultAngularVelocity = 0.28;
+constexpr double kMaxAngularVelocity = 0.50;
+constexpr double kMaxAngularAcceleration = 0.7;
 constexpr double kStopVelocityEpsilon = 1e-4;
 constexpr double kStopSettleSeconds = 0.35;
 constexpr double kCarryVelocityScale = 0.5;
@@ -47,11 +51,19 @@ constexpr double kMaxGripperSpeed = 0.08;
 constexpr double kMaxGraspForce = 60.0;
 constexpr double kMaxPayloadMass = 1.0;
 constexpr double kJointLimitMargin = 0.08;
+constexpr double kStateLogPeriodSeconds = 0.05;
 constexpr int64_t kDefaultWatchdogMs = 120;
 constexpr int64_t kMinWatchdogMs = 50;
 constexpr int64_t kMaxWatchdogMs = 500;
 constexpr const char* kDefaultInputDevice =
     "/dev/input/by-path/platform-i8042-serio-0-event-kbd";
+constexpr const char* kDefaultResetConfigPath =
+    "safe_controls/config/franka_reset_default_q.txt";
+constexpr double kResetSkipThreshold = 0.005;
+constexpr double kResetMaxJointDelta = 2.5;
+constexpr double kResetMaxJointVelocity = 0.22;
+constexpr double kResetMinDurationSeconds = 3.0;
+constexpr double kResetMaxDurationSeconds = 30.0;
 constexpr std::array<double, 7> kJointLowerLimits{
     {-2.8973, -1.7628, -2.8973, -3.0718, -2.8973, -0.0175, -2.8973}};
 constexpr std::array<double, 7> kJointUpperLimits{
@@ -61,6 +73,73 @@ int64_t monotonicMilliseconds() {
   const auto now = std::chrono::steady_clock::now().time_since_epoch();
   return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
 }
+
+double epochSeconds() {
+  const auto now = std::chrono::system_clock::now().time_since_epoch();
+  return std::chrono::duration<double>(now).count();
+}
+
+template <typename Array>
+void writeArray(std::ostream& out, const Array& values) {
+  out << '[';
+  for (size_t i = 0; i < values.size(); ++i) {
+    if (i != 0) {
+      out << ',';
+    }
+    out << values[i];
+  }
+  out << ']';
+}
+
+class StateJsonlWriter {
+ public:
+  explicit StateJsonlWriter(const std::string& path) {
+    if (path.empty()) {
+      return;
+    }
+    out_.open(path, std::ios::out | std::ios::trunc);
+    if (!out_) {
+      throw std::runtime_error("failed to open state jsonl path: " + path);
+    }
+    out_.setf(std::ios::fixed);
+    out_.precision(9);
+    std::cout << "State JSONL: " << path << " at " << (1.0 / kStateLogPeriodSeconds)
+              << " Hz\n";
+  }
+
+  void maybeWrite(const franka::RobotState& state,
+                  const std::array<double, 6>& command,
+                  double gripper_width,
+                  bool gripper_grasped,
+                  bool carrying_object,
+                  double period_sec) {
+    if (!out_) {
+      return;
+    }
+    elapsed_ += period_sec;
+    if (elapsed_ < kStateLogPeriodSeconds) {
+      return;
+    }
+    elapsed_ = 0.0;
+
+    out_ << "{\"stamp\":" << epochSeconds() << ",\"q\":";
+    writeArray(out_, state.q);
+    out_ << ",\"dq\":";
+    writeArray(out_, state.dq);
+    out_ << ",\"O_T_EE\":";
+    writeArray(out_, state.O_T_EE);
+    out_ << ",\"cartesian_velocity_command\":";
+    writeArray(out_, command);
+    out_ << ",\"gripper_width\":" << gripper_width
+         << ",\"gripper_is_grasped\":" << (gripper_grasped ? "true" : "false")
+         << ",\"carrying_object\":" << (carrying_object ? "true" : "false") << "}\n";
+    out_.flush();
+  }
+
+ private:
+  std::ofstream out_;
+  double elapsed_{0.0};
+};
 
 class RawTerminal {
  public:
@@ -152,10 +231,12 @@ void printHelp(
             << "  w/s    +X / -X\n"
             << "  a/d    +Y / -Y\n"
             << "  r/f    +Z up / -Z down\n"
+            << "  j/l    rotate gripper around its own tool Z axis\n"
             << "  [/]    close / open gripper by one small step\n"
             << "  g      grasp object and hold\n"
             << "  o      fully open gripper\n"
             << "  t      safe lift +Z by " << kSafeLiftDistance << " m\n"
+            << "  p      stop Cartesian control, reset to default joint pose, then continue\n"
             << "  m      toggle latched multi-axis mode\n"
             << "  space  stop translation in latched mode\n"
             << "  q      quit\n\n"
@@ -174,7 +255,8 @@ void printHelp(
             << "No-key watchdog: " << watchdog_ms
             << " ms in terminal fallback; evdev stops on key release.\n"
             << "Latched mode is only for terminal fallback; evdev uses real key-up/key-down.\n"
-            << "Orientation velocity is always zero.\n";
+            << "Angular velocity: " << kDefaultAngularVelocity
+            << " rad/s around the gripper tool Z axis.\n";
 }
 
 void runGripperStep(franka::Gripper& gripper, double delta_width) {
@@ -281,6 +363,27 @@ bool codeToAxisDirection(uint16_t code, size_t& axis, int& direction) {
   }
 }
 
+bool keyToRotationDirection(char key, int& direction) {
+  if (key == 'j' || key == 'l') {
+    direction = key == 'l' ? 1 : -1;
+    return true;
+  }
+  return false;
+}
+
+bool codeToRotationDirection(uint16_t code, int& direction) {
+  switch (code) {
+    case KEY_J:
+      direction = -1;
+      return true;
+    case KEY_L:
+      direction = 1;
+      return true;
+    default:
+      return false;
+  }
+}
+
 bool liftAllowed(const franka::RobotState& state) {
   bool allowed = true;
   for (size_t i = 0; i < state.q.size(); ++i) {
@@ -294,6 +397,100 @@ bool liftAllowed(const franka::RobotState& state) {
     }
   }
   return allowed;
+}
+
+std::array<double, 7> readResetTarget(const std::string& path) {
+  std::ifstream input(path);
+  if (!input) {
+    throw std::runtime_error("failed to open reset config: " + path);
+  }
+
+  std::array<double, 7> target{};
+  for (size_t i = 0; i < target.size(); ++i) {
+    if (!(input >> target[i])) {
+      throw std::runtime_error("reset config must contain 7 whitespace-separated joint values");
+    }
+    if (target[i] < kJointLowerLimits[i] || target[i] > kJointUpperLimits[i]) {
+      throw std::invalid_argument("reset target joint " + std::to_string(i + 1) +
+                                  " is outside Franka joint limits");
+    }
+  }
+  return target;
+}
+
+double maxAbsJointDelta(const std::array<double, 7>& a, const std::array<double, 7>& b) {
+  double result = 0.0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    result = std::max(result, std::abs(a[i] - b[i]));
+  }
+  return result;
+}
+
+void printJointArray(const std::string& label, const std::array<double, 7>& values) {
+  std::cout << label << ": [";
+  for (size_t i = 0; i < values.size(); ++i) {
+    std::cout << values[i] << (i + 1 == values.size() ? "" : ", ");
+  }
+  std::cout << "]\n";
+}
+
+void resetToDefaultPoseIfNeeded(franka::Robot& robot, const std::string& reset_config_path) {
+  if (reset_config_path.empty()) {
+    std::cout << "Startup reset disabled.\n";
+    return;
+  }
+
+  const std::array<double, 7> target = readResetTarget(reset_config_path);
+  const franka::RobotState before = robot.readOnce();
+  if (safe_controls::stateHasErrors(before)) {
+    throw std::runtime_error("refusing startup reset while robot reports errors");
+  }
+
+  const double max_delta = maxAbsJointDelta(before.q, target);
+  printJointArray("startup reset target q", target);
+  std::cout << "startup reset max joint delta: " << max_delta << " rad\n";
+  if (max_delta < kResetSkipThreshold) {
+    std::cout << "Already near reset pose; skipping startup reset.\n";
+    return;
+  }
+  if (max_delta > kResetMaxJointDelta) {
+    throw std::runtime_error("startup reset refused: max joint delta exceeds safety limit");
+  }
+
+  const double duration_seconds = std::clamp(
+      max_delta * M_PI / (2.0 * kResetMaxJointVelocity),
+      kResetMinDurationSeconds,
+      kResetMaxDurationSeconds);
+  std::cout << "Startup reset running without typed confirmation, duration "
+            << duration_seconds << " s.\n";
+
+  std::array<double, 7> q_start{};
+  std::array<double, 7> q_cmd{};
+  bool initialized = false;
+  double elapsed = 0.0;
+
+  robot.control([&](const franka::RobotState& state,
+                    franka::Duration period) -> franka::JointPositions {
+    elapsed += period.toSec();
+    if (!initialized) {
+      q_start = state.q_d;
+      q_cmd = q_start;
+      initialized = true;
+    }
+
+    const double clamped_time = std::min(elapsed, duration_seconds);
+    const double blend = 0.5 - 0.5 * std::cos(M_PI * clamped_time / duration_seconds);
+    for (size_t i = 0; i < q_cmd.size(); ++i) {
+      q_cmd[i] = q_start[i] + (target[i] - q_start[i]) * blend;
+    }
+
+    franka::JointPositions output(q_cmd);
+    if (elapsed >= duration_seconds) {
+      std::cout << "\nStartup reset finished.\n";
+      return franka::MotionFinished(output);
+    }
+    return output;
+  });
 }
 
 }  // namespace
@@ -316,8 +513,17 @@ int main(int argc, char** argv) {
         input_device.clear();
       }
     }
+    const std::string state_jsonl_path = argc >= 7 ? argv[6] : "";
+    std::string reset_config_path =
+        argc >= 8 ? std::string(argv[7]) : std::string(kDefaultResetConfigPath);
+    if (reset_config_path == "none") {
+      reset_config_path.clear();
+    }
     if (velocity <= 0.0 || velocity > kMaxLinearVelocity) {
       throw std::invalid_argument("linear_velocity_m_per_s must be in (0.0, 0.15]");
+    }
+    if (kDefaultAngularVelocity <= 0.0 || kDefaultAngularVelocity > kMaxAngularVelocity) {
+      throw std::invalid_argument("internal angular velocity must be in (0.0, 0.50]");
     }
     if (watchdog_ms < kMinWatchdogMs || watchdog_ms > kMaxWatchdogMs) {
       throw std::invalid_argument("watchdog_ms must be in [50, 500]");
@@ -339,7 +545,6 @@ int main(int argc, char** argv) {
     }
 
     franka::Robot robot(hostname, franka::RealtimeConfig::kIgnore);
-    franka::Gripper gripper(hostname);
     safe_controls::setConservativeBehavior(robot);
     if (payload_mass > 0.0) {
       robot.setLoad(
@@ -348,6 +553,15 @@ int main(int argc, char** argv) {
           {{0.0001, 0.0, 0.0, 0.0, 0.0001, 0.0, 0.0, 0.0, 0.0001}});
     }
 
+    const franka::RobotState before_reset = robot.readOnce();
+    safe_controls::printCompactState(before_reset);
+    if (safe_controls::stateHasErrors(before_reset)) {
+      std::cerr << "Refusing to start while robot reports errors.\n";
+      return 2;
+    }
+    std::cout << "Startup reset is not automatic. Press p during keyboard control to reset.\n";
+
+    franka::Gripper gripper(hostname);
     const franka::RobotState before = robot.readOnce();
     safe_controls::printCompactState(before);
     if (safe_controls::stateHasErrors(before)) {
@@ -357,13 +571,14 @@ int main(int argc, char** argv) {
     std::cout << "O_T_EE translation: [" << before.O_T_EE[12] << ", " << before.O_T_EE[13]
               << ", " << before.O_T_EE[14] << "] m\n";
     const franka::GripperState gripper_before = gripper.readOnce();
+    std::atomic<double> gripper_width{gripper_before.width};
+    std::atomic<bool> gripper_is_grasped{gripper_before.is_grasped};
     std::cout << "gripper width: " << gripper_before.width << " m, max_width: "
               << gripper_before.max_width << " m, is_grasped: " << std::boolalpha
               << gripper_before.is_grasped << "\n";
-    if (!safe_controls::requireTypedYes("FCI keyboard Cartesian velocity control")) {
-      std::cerr << "Cancelled.\n";
-      return 3;
-    }
+    StateJsonlWriter state_writer(state_jsonl_path);
+    std::cout << "\nStarting FCI keyboard Cartesian velocity control without typed confirmation.\n"
+              << "Keep the workspace clear and keep the emergency stop reachable.\n";
 
     printHelp(velocity, watchdog_ms, payload_mass, input_device);
     RawTerminal terminal;
@@ -373,7 +588,11 @@ int main(int argc, char** argv) {
       active_direction[i].store(0);
       last_command_ms[i].store(0);
     }
+    std::atomic<int> active_rotation_direction{0};
+    std::atomic<int64_t> last_rotation_command_ms{0};
+    std::atomic<bool> keep_running{true};
     std::atomic<bool> running{true};
+    std::atomic<bool> reset_requested{false};
     std::atomic<bool> carrying_object{false};
     std::atomic<bool> lift_requested{false};
     std::atomic<bool> latched_mode{false};
@@ -390,7 +609,13 @@ int main(int argc, char** argv) {
         gripper_thread.join();
       }
       gripper_thread = std::thread(
-          [&gripper, &gripper_busy, &carrying_object, &lift_requested, key]() {
+          [&gripper,
+           &gripper_busy,
+           &carrying_object,
+           &lift_requested,
+           &gripper_width,
+           &gripper_is_grasped,
+           key]() {
         try {
           if (key == '[' || key == ']') {
             const double delta_width = key == '[' ? -kDefaultGripperStep : kDefaultGripperStep;
@@ -406,6 +631,9 @@ int main(int argc, char** argv) {
               carrying_object.store(false);
             }
           }
+          const franka::GripperState current = gripper.readOnce();
+          gripper_width.store(current.width);
+          gripper_is_grasped.store(current.is_grasped);
         } catch (const franka::Exception& e) {
           std::cerr << "gripper libfranka error: " << e.what() << "\n";
         } catch (const std::exception& e) {
@@ -417,19 +645,26 @@ int main(int argc, char** argv) {
 
     auto handleTerminalKey = [&](char key) {
         if (key == 'q') {
+          keep_running.store(false);
           running.store(false);
+        } else if (key == 'p') {
+          reset_requested.store(true);
+          running.store(false);
+          std::cout << "reset requested; stopping Cartesian control first\n";
         } else if (key == 'm') {
           const bool enabled = !latched_mode.load();
           latched_mode.store(enabled);
           for (auto& direction : active_direction) {
             direction.store(0);
           }
+          active_rotation_direction.store(0);
           std::cout << (enabled ? "latched multi-axis mode on\n" : "latched multi-axis mode off\n");
         } else if (key == ' ') {
           for (auto& direction : active_direction) {
             direction.store(0);
           }
-          std::cout << "translation stopped\n";
+          active_rotation_direction.store(0);
+          std::cout << "Cartesian motion stopped\n";
         } else if (key == 'w' || key == 's' || key == 'a' || key == 'd' || key == 'r' ||
                    key == 'f') {
           if (key == 'w' || key == 's') {
@@ -446,6 +681,13 @@ int main(int argc, char** argv) {
             for (auto& last_ms : last_command_ms) {
               last_ms.store(monotonicMilliseconds());
             }
+            last_rotation_command_ms.store(monotonicMilliseconds());
+          }
+        } else if (key == 'j' || key == 'l') {
+          int direction = 0;
+          if (keyToRotationDirection(key, direction)) {
+            active_rotation_direction.store(direction);
+            last_rotation_command_ms.store(monotonicMilliseconds());
           }
         } else if (key == 't') {
           lift_requested.store(true);
@@ -469,16 +711,31 @@ int main(int argc, char** argv) {
         }
         return;
       }
+      if (codeToRotationDirection(code, direction)) {
+        if (value == 1) {
+          active_rotation_direction.store(direction);
+          last_rotation_command_ms.store(monotonicMilliseconds());
+        } else if (value == 0 && active_rotation_direction.load() == direction) {
+          active_rotation_direction.store(0);
+        }
+        return;
+      }
       if (value != 1) {
         return;
       }
       if (code == KEY_Q) {
+        keep_running.store(false);
         running.store(false);
+      } else if (code == KEY_P) {
+        reset_requested.store(true);
+        running.store(false);
+        std::cout << "reset requested; stopping Cartesian control first\n";
       } else if (code == KEY_SPACE) {
         for (auto& direction_ref : active_direction) {
           direction_ref.store(0);
         }
-        std::cout << "translation stopped\n";
+        active_rotation_direction.store(0);
+        std::cout << "Cartesian motion stopped\n";
       } else if (code == KEY_T) {
         lift_requested.store(true);
       } else if (code == KEY_G) {
@@ -497,7 +754,7 @@ int main(int argc, char** argv) {
         try {
           EvdevKeyboard keyboard(input_device);
           evdev_mode_active.store(true);
-          while (running.load()) {
+          while (keep_running.load()) {
             uint16_t code = 0;
             int32_t value = 0;
             if (keyboard.readKeyEvent(code, value)) {
@@ -514,7 +771,7 @@ int main(int argc, char** argv) {
         }
       }
 
-      while (running.load()) {
+      while (keep_running.load()) {
         const char key = terminal.readKey();
         if (key == 0) {
           std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -524,21 +781,35 @@ int main(int argc, char** argv) {
       }
     });
     std::thread terminal_drain_thread([&]() {
-      while (running.load() && drain_terminal.load()) {
+      while (keep_running.load() && drain_terminal.load()) {
         terminal.readKey();
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
       }
     });
 
-    std::array<double, 6> command{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
-    bool lift_active = false;
-    bool lift_settling = false;
-    double lift_start_z = 0.0;
-    double lift_settle_elapsed = 0.0;
-    double stop_settle_elapsed = 0.0;
     try {
-      robot.control([&](const franka::RobotState& state,
-                        franka::Duration period) -> franka::CartesianVelocities {
+      while (keep_running.load()) {
+        running.store(true);
+        reset_requested.store(false);
+        for (auto& direction : active_direction) {
+          direction.store(0);
+        }
+        for (auto& last_ms : last_command_ms) {
+          last_ms.store(0);
+        }
+        active_rotation_direction.store(0);
+        last_rotation_command_ms.store(0);
+        lift_requested.store(false);
+        latched_mode.store(false);
+        std::array<double, 6> command{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+        bool lift_active = false;
+        bool lift_settling = false;
+        double lift_start_z = 0.0;
+        double lift_settle_elapsed = 0.0;
+        double stop_settle_elapsed = 0.0;
+
+        robot.control([&](const franka::RobotState& state,
+                          franka::Duration period) -> franka::CartesianVelocities {
         std::array<double, 6> target{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
         if (safe_controls::stateHasErrors(state)) {
           running.store(false);
@@ -551,6 +822,7 @@ int main(int argc, char** argv) {
             for (auto& direction : active_direction) {
               direction.store(0);
             }
+            active_rotation_direction.store(0);
             if (liftAllowed(state)) {
               lift_active = true;
               lift_settling = false;
@@ -578,7 +850,10 @@ int main(int argc, char** argv) {
             const bool command_stopped =
                 std::abs(command[0]) <= kStopVelocityEpsilon &&
                 std::abs(command[1]) <= kStopVelocityEpsilon &&
-                std::abs(command[2]) <= kStopVelocityEpsilon;
+                std::abs(command[2]) <= kStopVelocityEpsilon &&
+                std::abs(command[3]) <= kStopVelocityEpsilon &&
+                std::abs(command[4]) <= kStopVelocityEpsilon &&
+                std::abs(command[5]) <= kStopVelocityEpsilon;
             if (command_stopped) {
               lift_settle_elapsed += period.toSec();
             } else {
@@ -609,16 +884,42 @@ int main(int argc, char** argv) {
                 target[axis] *= scale;
               }
             }
+            const int rotation_direction = active_rotation_direction.load();
+            const int64_t rotation_age_ms = now_ms - last_rotation_command_ms.load();
+            if (rotation_direction != 0 &&
+                (evdev_mode_active.load() || latched_mode.load() ||
+                 rotation_age_ms <= watchdog_ms)) {
+              const double angular_velocity =
+                  kDefaultAngularVelocity * (carrying_object.load() ? kCarryVelocityScale : 1.0);
+              target[3] = state.O_T_EE[8] * angular_velocity * rotation_direction;
+              target[4] = state.O_T_EE[9] * angular_velocity * rotation_direction;
+              target[5] = state.O_T_EE[10] * angular_velocity * rotation_direction;
+            } else if (!evdev_mode_active.load() && !latched_mode.load() &&
+                       rotation_age_ms > watchdog_ms) {
+              active_rotation_direction.store(0);
+            }
           }
         } else {
           lift_active = false;
           for (auto& direction : active_direction) {
             direction.store(0);
           }
+          active_rotation_direction.store(0);
         }
 
-        const double max_delta = kMaxLinearAcceleration * period.toSec();
         for (size_t i = 0; i < 3; ++i) {
+          const double max_delta = kMaxLinearAcceleration * period.toSec();
+          const double delta = target[i] - command[i];
+          if (delta > max_delta) {
+            command[i] += max_delta;
+          } else if (delta < -max_delta) {
+            command[i] -= max_delta;
+          } else {
+            command[i] = target[i];
+          }
+        }
+        for (size_t i = 3; i < 6; ++i) {
+          const double max_delta = kMaxAngularAcceleration * period.toSec();
           const double delta = target[i] - command[i];
           if (delta > max_delta) {
             command[i] += max_delta;
@@ -630,7 +931,10 @@ int main(int argc, char** argv) {
         }
         if (!running.load() && std::abs(command[0]) <= kStopVelocityEpsilon &&
             std::abs(command[1]) <= kStopVelocityEpsilon &&
-            std::abs(command[2]) <= kStopVelocityEpsilon) {
+            std::abs(command[2]) <= kStopVelocityEpsilon &&
+            std::abs(command[3]) <= kStopVelocityEpsilon &&
+            std::abs(command[4]) <= kStopVelocityEpsilon &&
+            std::abs(command[5]) <= kStopVelocityEpsilon) {
           stop_settle_elapsed += period.toSec();
           if (stop_settle_elapsed >= kStopSettleSeconds) {
             std::array<double, 6> stop{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
@@ -639,10 +943,41 @@ int main(int argc, char** argv) {
         } else {
           stop_settle_elapsed = 0.0;
         }
+        state_writer.maybeWrite(state,
+                                command,
+                                gripper_width.load(),
+                                gripper_is_grasped.load(),
+                                carrying_object.load(),
+                                period.toSec());
         return franka::CartesianVelocities(command);
-      });
+        });
+
+        if (reset_requested.load() && keep_running.load()) {
+          if (gripper_thread.joinable()) {
+            gripper_thread.join();
+          }
+          try {
+            std::cout << "Running reset to default pose.\n";
+            resetToDefaultPoseIfNeeded(robot, reset_config_path);
+            const franka::RobotState after_reset = robot.readOnce();
+            safe_controls::printCompactState(after_reset);
+            std::cout << "Reset finished. Keyboard control is active again.\n";
+          } catch (const franka::Exception& e) {
+            std::cerr << "reset libfranka error: " << e.what() << "\n";
+            std::cerr << "Reset failed. Keyboard control is active again.\n";
+          } catch (const std::exception& e) {
+            std::cerr << "reset error: " << e.what() << "\n";
+            std::cerr << "Reset failed. Keyboard control is active again.\n";
+          }
+          reset_requested.store(false);
+          continue;
+        }
+
+        break;
+      }
     } catch (...) {
       running.store(false);
+      keep_running.store(false);
       drain_terminal.store(false);
       if (keyboard_thread.joinable()) {
         keyboard_thread.join();
@@ -657,6 +992,7 @@ int main(int argc, char** argv) {
     }
 
     running.store(false);
+    keep_running.store(false);
     drain_terminal.store(false);
     if (keyboard_thread.joinable()) {
       keyboard_thread.join();

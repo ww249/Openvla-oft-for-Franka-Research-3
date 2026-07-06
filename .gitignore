@@ -13,11 +13,14 @@ __pycache__/
 
 # Local camera probe outputs.
 captures/
+captures_probe/
+captures_probe_external/
 
 # Local dry-run logs.
 dryrun_logs/
 
 # ROS2 workspace generated outputs.
+ros2_ws/src/franka_ros2/
 ros2_ws/build/
 ros2_ws/install/
 ros2_ws/log/

@@ -97,22 +97,25 @@ Keys command translation in the Franka base/world frame:
 w/s    +X / -X
 a/d    +Y / -Y
 r/f    +Z up / -Z down
+j/l    rotate gripper around its own tool Z axis
 [/]    close / open gripper by one small step
 g      grasp object and hold
 o      fully open gripper
 t      safe lift +Z by 5 cm
+p      stop Cartesian control, reset to default joint pose, then continue
 m      toggle latched multi-axis mode
 space  stop translation in latched mode
 q      open gripper, then quit
 ```
 
-The default linear velocity is 0.06 m/s. Orientation velocity is always zero.
+The default linear velocity is 0.06 m/s. The default gripper roll velocity is
+0.28 rad/s around the current end-effector tool Z axis.
 Multiple translation keys can be held together for diagonal motion, such as
 `w+d` for combined X/Y movement. The combined vector is normalized so diagonal
 motion does not exceed the configured linear velocity.
 In evdev mode, multiple translation keys can be held together directly and
-releasing all `w/a/s/d/r/f` keys stops motion. Because a normal terminal may only
-repeat the last held key, use latched multi-axis mode only in terminal fallback:
+releasing all `w/a/s/d/r/f/j/l` keys stops motion. Because a normal terminal may only
+repeat the last held key, use latched multi-axis/roll mode only in terminal fallback:
 press `m`, press `w` then `d`, and the robot keeps moving diagonally until
 `space` is pressed.
 After a successful `g`, manual Cartesian velocity is scaled to 50 percent for carry mode.
