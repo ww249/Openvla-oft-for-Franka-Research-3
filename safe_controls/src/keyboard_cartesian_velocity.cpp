@@ -30,12 +30,12 @@ namespace {
 constexpr double kDefaultLinearVelocity = 0.06;
 constexpr double kMaxLinearVelocity = 0.15;
 constexpr double kMaxLinearAcceleration = 0.35;
-constexpr double kDefaultAngularVelocity = 0.28;
+constexpr double kDefaultAngularVelocity = 0.20;
 constexpr double kMaxAngularVelocity = 0.50;
 constexpr double kMaxAngularAcceleration = 0.7;
 constexpr double kStopVelocityEpsilon = 1e-4;
 constexpr double kStopSettleSeconds = 0.35;
-constexpr double kCarryVelocityScale = 0.5;
+constexpr double kCarryVelocityScale = 1.0;
 constexpr double kSafeLiftVelocity = 0.025;
 constexpr double kSafeLiftDistance = 0.05;
 constexpr double kLiftSettleSeconds = 0.35;
@@ -64,6 +64,7 @@ constexpr double kResetMaxJointDelta = 2.5;
 constexpr double kResetMaxJointVelocity = 0.22;
 constexpr double kResetMinDurationSeconds = 3.0;
 constexpr double kResetMaxDurationSeconds = 30.0;
+constexpr double kWristRollRotationGuardAbsQ7 = 2.85;
 constexpr std::array<double, 7> kJointLowerLimits{
     {-2.8973, -1.7628, -2.8973, -3.0718, -2.8973, -0.0175, -2.8973}};
 constexpr std::array<double, 7> kJointUpperLimits{
@@ -228,11 +229,12 @@ void printHelp(
     double velocity, int64_t watchdog_ms, double payload_mass, const std::string& input_device) {
   std::cout << "\nFranka FCI keyboard Cartesian velocity control\n"
             << "Base/world-frame translation keys:\n"
-            << "  w/s    +X / -X\n"
-            << "  a/d    +Y / -Y\n"
+            << "  w/s    -X / +X\n"
+            << "  a/d    -Y / +Y\n"
             << "  r/f    +Z up / -Z down\n"
             << "  j/l    rotate gripper around its own tool Z axis\n"
             << "  [/]    close / open gripper by one small step\n"
+            << "  h      home gripper if max_width is invalid\n"
             << "  g      grasp object and hold\n"
             << "  o      fully open gripper\n"
             << "  t      safe lift +Z by " << kSafeLiftDistance << " m\n"
@@ -261,6 +263,9 @@ void printHelp(
 
 void runGripperStep(franka::Gripper& gripper, double delta_width) {
   const franka::GripperState before = gripper.readOnce();
+  if (before.max_width <= 0.0) {
+    throw std::runtime_error("gripper max_width is invalid; press h to home the gripper first");
+  }
   const double target_width = std::clamp(before.width + delta_width, 0.0, before.max_width);
   if (std::abs(target_width - before.width) < 1e-5) {
     std::cout << "gripper already at limit, width=" << before.width << " m\n";
@@ -275,7 +280,7 @@ void runGripperStep(franka::Gripper& gripper, double delta_width) {
 bool runGripperGrasp(franka::Gripper& gripper) {
   const franka::GripperState before = gripper.readOnce();
   if (before.max_width <= 0.0) {
-    throw std::runtime_error("gripper max_width is invalid; homing may be required");
+    throw std::runtime_error("gripper max_width is invalid; press h to home the gripper first");
   }
 
   const double target_width = kDefaultGraspWidth;
@@ -305,6 +310,9 @@ bool runGripperGrasp(franka::Gripper& gripper) {
 
 bool runGripperOpen(franka::Gripper& gripper) {
   const franka::GripperState before = gripper.readOnce();
+  if (before.max_width <= 0.0) {
+    throw std::runtime_error("gripper max_width is invalid; press h to home the gripper first");
+  }
   const bool reached = gripper.move(before.max_width, kDefaultGripperSpeed);
   const franka::GripperState after = gripper.readOnce();
   std::cout << "open command width " << before.width << " -> " << after.width
@@ -313,15 +321,28 @@ bool runGripperOpen(franka::Gripper& gripper) {
   return reached;
 }
 
+bool runGripperHoming(franka::Gripper& gripper) {
+  const franka::GripperState before = gripper.readOnce();
+  std::cout << "homing gripper, before width=" << before.width
+            << " m, max_width=" << before.max_width << " m\n";
+  const bool homed = gripper.homing();
+  const franka::GripperState after = gripper.readOnce();
+  std::cout << "homing result=" << std::boolalpha << homed
+            << ", width=" << after.width
+            << " m, max_width=" << after.max_width
+            << " m, is_grasped=" << after.is_grasped << "\n";
+  return homed && after.max_width > 0.0;
+}
+
 bool keyToAxisDirection(char key, size_t& axis, int& direction) {
   if (key == 'w' || key == 's') {
     axis = 0;
-    direction = key == 'w' ? 1 : -1;
+    direction = key == 'w' ? -1 : 1;
     return true;
   }
   if (key == 'a' || key == 'd') {
     axis = 1;
-    direction = key == 'a' ? 1 : -1;
+    direction = key == 'a' ? -1 : 1;
     return true;
   }
   if (key == 'r' || key == 'f') {
@@ -336,19 +357,19 @@ bool codeToAxisDirection(uint16_t code, size_t& axis, int& direction) {
   switch (code) {
     case KEY_W:
       axis = 0;
-      direction = 1;
+      direction = -1;
       return true;
     case KEY_S:
       axis = 0;
-      direction = -1;
+      direction = 1;
       return true;
     case KEY_A:
       axis = 1;
-      direction = 1;
+      direction = -1;
       return true;
     case KEY_D:
       axis = 1;
-      direction = -1;
+      direction = 1;
       return true;
     case KEY_R:
       axis = 2;
@@ -397,6 +418,10 @@ bool liftAllowed(const franka::RobotState& state) {
     }
   }
   return allowed;
+}
+
+bool wristRollRotationAllowed(const franka::RobotState& state) {
+  return std::abs(state.q[6]) < kWristRollRotationGuardAbsQ7;
 }
 
 std::array<double, 7> readResetTarget(const std::string& path) {
@@ -626,6 +651,10 @@ int main(int argc, char** argv) {
             if (grasped) {
               lift_requested.store(true);
             }
+          } else if (key == 'h') {
+            if (runGripperHoming(gripper)) {
+              carrying_object.store(false);
+            }
           } else {
             if (runGripperOpen(gripper)) {
               carrying_object.store(false);
@@ -668,10 +697,10 @@ int main(int argc, char** argv) {
         } else if (key == 'w' || key == 's' || key == 'a' || key == 'd' || key == 'r' ||
                    key == 'f') {
           if (key == 'w' || key == 's') {
-            active_direction[0].store(key == 'w' ? 1 : -1);
+            active_direction[0].store(key == 'w' ? -1 : 1);
             last_command_ms[0].store(monotonicMilliseconds());
           } else if (key == 'a' || key == 'd') {
-            active_direction[1].store(key == 'a' ? 1 : -1);
+            active_direction[1].store(key == 'a' ? -1 : 1);
             last_command_ms[1].store(monotonicMilliseconds());
           } else {
             active_direction[2].store(key == 'r' ? 1 : -1);
@@ -691,7 +720,7 @@ int main(int argc, char** argv) {
           }
         } else if (key == 't') {
           lift_requested.store(true);
-        } else if (key == '[' || key == ']' || key == 'g' || key == 'o') {
+        } else if (key == '[' || key == ']' || key == 'g' || key == 'o' || key == 'h') {
           startGripperCommand(key);
         }
     };
@@ -740,6 +769,8 @@ int main(int argc, char** argv) {
         lift_requested.store(true);
       } else if (code == KEY_G) {
         startGripperCommand('g');
+      } else if (code == KEY_H) {
+        startGripperCommand('h');
       } else if (code == KEY_O) {
         startGripperCommand('o');
       } else if (code == KEY_LEFTBRACE) {
@@ -803,10 +834,11 @@ int main(int argc, char** argv) {
         latched_mode.store(false);
         std::array<double, 6> command{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
         bool lift_active = false;
-        bool lift_settling = false;
-        double lift_start_z = 0.0;
-        double lift_settle_elapsed = 0.0;
-        double stop_settle_elapsed = 0.0;
+    bool lift_settling = false;
+    double lift_start_z = 0.0;
+    double lift_settle_elapsed = 0.0;
+    double stop_settle_elapsed = 0.0;
+        bool rotation_guard_warned = false;
 
         robot.control([&](const franka::RobotState& state,
                           franka::Duration period) -> franka::CartesianVelocities {
@@ -889,11 +921,21 @@ int main(int argc, char** argv) {
             if (rotation_direction != 0 &&
                 (evdev_mode_active.load() || latched_mode.load() ||
                  rotation_age_ms <= watchdog_ms)) {
-              const double angular_velocity =
-                  kDefaultAngularVelocity * (carrying_object.load() ? kCarryVelocityScale : 1.0);
-              target[3] = state.O_T_EE[8] * angular_velocity * rotation_direction;
-              target[4] = state.O_T_EE[9] * angular_velocity * rotation_direction;
-              target[5] = state.O_T_EE[10] * angular_velocity * rotation_direction;
+              if (wristRollRotationAllowed(state)) {
+                rotation_guard_warned = false;
+                const double angular_velocity =
+                    kDefaultAngularVelocity * (carrying_object.load() ? kCarryVelocityScale : 1.0);
+                target[3] = state.O_T_EE[8] * angular_velocity * rotation_direction;
+                target[4] = state.O_T_EE[9] * angular_velocity * rotation_direction;
+                target[5] = state.O_T_EE[10] * angular_velocity * rotation_direction;
+              } else {
+                active_rotation_direction.store(0);
+                if (!rotation_guard_warned) {
+                  std::cerr << "rotation ignored: joint 7 near wrist limit, q7=" << state.q[6]
+                            << ". Press p to reset before rotating gripper.\n";
+                  rotation_guard_warned = true;
+                }
+              }
             } else if (!evdev_mode_active.load() && !latched_mode.load() &&
                        rotation_age_ms > watchdog_ms) {
               active_rotation_direction.store(0);

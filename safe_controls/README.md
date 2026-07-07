@@ -94,11 +94,12 @@ safe_controls/build/keyboard_cartesian_velocity 192.168.0.110 0.06 120 0.2 none
 Keys command translation in the Franka base/world frame:
 
 ```text
-w/s    +X / -X
-a/d    +Y / -Y
+w/s    -X / +X
+a/d    -Y / +Y
 r/f    +Z up / -Z down
 j/l    rotate gripper around its own tool Z axis
 [/]    close / open gripper by one small step
+h      home gripper if max_width is invalid
 g      grasp object and hold
 o      fully open gripper
 t      safe lift +Z by 5 cm
@@ -109,7 +110,7 @@ q      open gripper, then quit
 ```
 
 The default linear velocity is 0.06 m/s. The default gripper roll velocity is
-0.28 rad/s around the current end-effector tool Z axis.
+0.20 rad/s around the current end-effector tool Z axis.
 Multiple translation keys can be held together for diagonal motion, such as
 `w+d` for combined X/Y movement. The combined vector is normalized so diagonal
 motion does not exceed the configured linear velocity.
@@ -118,7 +119,7 @@ releasing all `w/a/s/d/r/f/j/l` keys stops motion. Because a normal terminal may
 repeat the last held key, use latched multi-axis/roll mode only in terminal fallback:
 press `m`, press `w` then `d`, and the robot keeps moving diagonally until
 `space` is pressed.
-After a successful `g`, manual Cartesian velocity is scaled to 50 percent for carry mode.
+After a successful `g`, manual Cartesian velocity stays the same as before grasping.
 The gripper step is 5 mm at 0.04 m/s. Gripper commands are relative width moves;
 only one gripper command runs at a time.
 `g` runs a Franka Hand `grasp` command toward 0 mm at 30 N, then applies this
@@ -143,6 +144,12 @@ Read the Franka Hand:
 
 ```bash
 safe_controls/build/read_gripper_once 192.168.0.110
+```
+
+Home the Franka Hand if `max_width` is zero or invalid:
+
+```bash
+safe_controls/build/gripper_homing 192.168.0.110
 ```
 
 Run a tiny Franka Hand move. Positive delta opens, negative delta closes. The program clamps

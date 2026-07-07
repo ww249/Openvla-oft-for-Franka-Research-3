@@ -18,12 +18,15 @@ target_link_libraries(safe_controls_common INTERFACE Franka::Franka)
 
 foreach(target
     read_state_once
+    read_pose_once
     read_gripper_once
+    gripper_homing
     hold_current_position
     tiny_joint_velocity
     tiny_joint_position
     keyboard_joint_pulse
     keyboard_cartesian_velocity
+    level_tool_z
     reset_to_default_pose
     tiny_joint_velocity_vector
     tiny_gripper_move)

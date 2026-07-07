@@ -2,6 +2,10 @@
 
 这套流程使用 `safe_controls` 直接控制真实机械臂，ROS2 只负责发布相机、桥接状态/动作、录制 rosbag。
 
+
+guvcview -d /dev/video4
+事实查看相机画面
+
 ## 开始前检查
 
 确认以下条件满足：
@@ -100,7 +104,7 @@ v  退出录制器
 ## 终端 4：启动机械臂控制
 
 使用下面这个命令可以读取真实键盘按下/松开事件，控制更稳定：
-
+如果夹爪g o有问题，按h，恢复夹爪状态
 ```bash
 cd ~/Codes/Franka
 mkdir -p datasets/live
@@ -119,11 +123,12 @@ sudo safe_controls/build/keyboard_cartesian_velocity \
 机械臂控制按键：
 
 ```text
-w/s    +X / -X
-a/d    +Y / -Y
+w/s    -X / +X
+a/d    -Y / +Y
 r/f    +Z / -Z
 j/l    绕夹爪自身 tool Z 轴旋转
 [/]    夹爪关一点 / 开一点
+h      夹爪 homing；当 max_width 为 0 或无效时先按这个
 g      抓取并保持
 o      完全打开夹爪
 t      安全上抬 5 cm
@@ -132,7 +137,7 @@ space  停止笛卡尔运动
 q      打开夹爪并退出
 ```
 
-当前夹爪旋转速度是 `0.28 rad/s`。
+当前夹爪旋转速度是 `0.20 rad/s`。夹住物体后，末端平移和旋转速度不会再自动变慢。
 
 ## 每条数据前：重置到默认位姿
 
@@ -241,4 +246,11 @@ robot_state_json
 
 ```text
 datasets/live/franka_fci_state.jsonl
+```
+
+如果夹爪显示 `max_width: 0`，或者按 `g` 提示 `gripper max_width is invalid`，说明 Franka Hand 需要 homing。可以在控制程序里按 `h`，或者单独运行：
+
+```bash
+cd ~/Codes/Franka
+safe_controls/build/gripper_homing 192.168.0.110
 ```

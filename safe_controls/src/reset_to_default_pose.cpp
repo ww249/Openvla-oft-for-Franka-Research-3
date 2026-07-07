@@ -17,7 +17,7 @@
 namespace {
 
 constexpr const char* kDefaultConfigPath = "safe_controls/config/franka_reset_default_q.txt";
-constexpr double kMaxJointDelta = 1.2;
+constexpr double kMaxJointDelta = 2.5;
 constexpr double kMaxJointVelocity = 0.22;
 constexpr double kMinDurationSeconds = 3.0;
 constexpr double kMaxDurationSeconds = 30.0;
