@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import math
+from bisect import bisect_left
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+import rosbag2_py
+import yaml
+from rclpy.serialization import deserialize_message
+from rosidl_runtime_py.utilities import get_message
+from sensor_msgs.msg import Image
+from std_msgs.msg import String
+
+
+def stamp_to_seconds(stamp: Any) -> float:
+    return float(stamp.sec) + float(stamp.nanosec) * 1e-9
+
+
+def bag_time_to_seconds(timestamp_ns: int) -> float:
+    return float(timestamp_ns) * 1e-9
+
+
+def load_episode_manifest(output_dir: Path) -> dict[str, dict]:
+    manifest = output_dir / "episodes.jsonl"
+    if not manifest.exists():
+        return {}
+    episodes = {}
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        bag_dir = row.get("bag_dir")
+        if bag_dir:
+            episodes[str(Path(bag_dir).resolve())] = row
+    return episodes
+
+
+def read_bag_messages(bag_dir: Path, topics: set[str]) -> dict[str, list[tuple[float, Any]]]:
+    storage_options = rosbag2_py.StorageOptions(uri=str(bag_dir), storage_id="sqlite3")
+    converter_options = rosbag2_py.ConverterOptions("", "")
+    reader = rosbag2_py.SequentialReader()
+    reader.open(storage_options, converter_options)
+
+    type_map = {topic.name: topic.type for topic in reader.get_all_topics_and_types()}
+    msg_types = {
+        topic: get_message(type_name)
+        for topic, type_name in type_map.items()
+        if topic in topics
+    }
+    messages: dict[str, list[tuple[float, Any]]] = {topic: [] for topic in topics}
+
+    while reader.has_next():
+        topic, data, timestamp_ns = reader.read_next()
+        if topic not in msg_types:
+            continue
+        msg = deserialize_message(data, msg_types[topic])
+        timestamp = bag_time_to_seconds(timestamp_ns)
+        if hasattr(msg, "header"):
+            timestamp = stamp_to_seconds(msg.header.stamp)
+        messages.setdefault(topic, []).append((timestamp, msg))
+    return messages
+
+
+def parse_json_messages(rows: list[tuple[float, String]]) -> list[tuple[float, dict]]:
+    parsed = []
+    for bag_stamp, msg in rows:
+        try:
+            payload = json.loads(msg.data)
+        except json.JSONDecodeError:
+            continue
+        stamp = float(payload.get("stamp") or bag_stamp)
+        parsed.append((stamp, payload))
+    parsed.sort(key=lambda item: item[0])
+    return parsed
+
+
+def pose_from_transform(values: list[float]) -> dict:
+    if len(values) != 16:
+        return {"position": [], "quaternion_xyzw": []}
+    r00, r01, r02 = values[0], values[4], values[8]
+    r10, r11, r12 = values[1], values[5], values[9]
+    r20, r21, r22 = values[2], values[6], values[10]
+    trace = r00 + r11 + r22
+    if trace > 0.0:
+        s = math.sqrt(trace + 1.0) * 2.0
+        qw = 0.25 * s
+        qx = (r21 - r12) / s
+        qy = (r02 - r20) / s
+        qz = (r10 - r01) / s
+    elif r00 > r11 and r00 > r22:
+        s = math.sqrt(1.0 + r00 - r11 - r22) * 2.0
+        qw = (r21 - r12) / s
+        qx = 0.25 * s
+        qy = (r01 + r10) / s
+        qz = (r02 + r20) / s
+    elif r11 > r22:
+        s = math.sqrt(1.0 + r11 - r00 - r22) * 2.0
+        qw = (r02 - r20) / s
+        qx = (r01 + r10) / s
+        qy = 0.25 * s
+        qz = (r12 + r21) / s
+    else:
+        s = math.sqrt(1.0 + r22 - r00 - r11) * 2.0
+        qw = (r10 - r01) / s
+        qx = (r02 + r20) / s
+        qy = (r12 + r21) / s
+        qz = 0.25 * s
+    norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if norm > 0.0:
+        qx, qy, qz, qw = qx / norm, qy / norm, qz / norm, qw / norm
+    return {
+        "position": [float(values[12]), float(values[13]), float(values[14])],
+        "quaternion_xyzw": [float(qx), float(qy), float(qz), float(qw)],
+    }
+
+
+def nearest(rows: list[tuple[float, Any]], timestamp: float, max_dt: float) -> tuple[float, Any] | None:
+    if not rows:
+        return None
+    stamps = [row[0] for row in rows]
+    index = bisect_left(stamps, timestamp)
+    candidates = []
+    if index < len(rows):
+        candidates.append(rows[index])
+    if index > 0:
+        candidates.append(rows[index - 1])
+    best = min(candidates, key=lambda item: abs(item[0] - timestamp))
+    if abs(best[0] - timestamp) > max_dt:
+        return None
+    return best
+
+
+def image_to_bgr(msg: Image) -> np.ndarray:
+    channels = 3
+    if msg.encoding not in {"rgb8", "bgr8"}:
+        raise ValueError(f"unsupported image encoding: {msg.encoding}")
+    image = np.frombuffer(bytes(msg.data), dtype=np.uint8).reshape(msg.height, msg.width, channels)
+    if msg.encoding == "rgb8":
+        return cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+    return image
+
+
+def action_from_payload(payload: dict, step_dt: float) -> list[float]:
+    action = payload.get("action") or payload.get("action_command") or []
+    if len(action) == 6:
+        action = list(action) + [float(payload.get("gripper_action", 0.0))]
+    values = [float(value) for value in action[:7]]
+    if len(values) >= 6:
+        values[:6] = [value * step_dt for value in values[:6]]
+    return values
+
+
+def cartesian_velocity_from_payload(payload: dict) -> list[float]:
+    velocity = payload.get("cartesian_velocity") or payload.get("cartesian_velocity_command") or []
+    if not velocity:
+        action = payload.get("action") or payload.get("action_command") or []
+        velocity = action[:6]
+    return [float(value) for value in velocity[:6]]
+
+
+def proprio_from_payload(payload: dict) -> list[float]:
+    proprio = payload.get("proprio") or []
+    return [float(value) for value in proprio[:8]]
+
+
+def proprio_from_robot_and_gripper(robot_payload: dict, gripper_payload: dict) -> list[float]:
+    pose = robot_payload.get("ee_pose") or {}
+    position = pose.get("position") or []
+    quaternion = pose.get("quaternion_xyzw") or []
+    if not position or not quaternion:
+        transform = [float(value) for value in robot_payload.get("O_T_EE", [])]
+        pose = pose_from_transform(transform)
+        position = pose.get("position") or []
+        quaternion = pose.get("quaternion_xyzw") or []
+    if len(position) != 3 or len(quaternion) != 4:
+        return []
+    width = float(gripper_payload.get("width", 0.0))
+    return [float(value) for value in position + quaternion + [width]]
+
+
+def write_metadata(path: Path, metadata: dict) -> None:
+    path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def median_image_dt(images: list[tuple[float, Any]], fallback: float) -> float:
+    if len(images) < 2:
+        return fallback
+    deltas = [
+        images[index + 1][0] - images[index][0]
+        for index in range(len(images) - 1)
+        if images[index + 1][0] > images[index][0]
+    ]
+    if not deltas:
+        return fallback
+    deltas.sort()
+    return float(deltas[len(deltas) // 2])
+
+
+def convert_episode(args: argparse.Namespace, bag_dir: Path, manifest_row: dict | None) -> dict:
+    topics = {
+        args.image_topic,
+        args.action_topic,
+        args.proprio_topic,
+        args.robot_state_topic,
+        args.gripper_state_topic,
+    }
+    messages = read_bag_messages(bag_dir, topics)
+    images = sorted(messages.get(args.image_topic, []), key=lambda item: item[0])
+    actions = parse_json_messages(messages.get(args.action_topic, []))
+    proprios = parse_json_messages(messages.get(args.proprio_topic, []))
+    robot_states = parse_json_messages(messages.get(args.robot_state_topic, []))
+    gripper_states = parse_json_messages(messages.get(args.gripper_state_topic, []))
+    step_dt = median_image_dt(images, 1.0 / args.default_action_hz)
+
+    episode_id = bag_dir.name
+    out_dir = args.output_dir.expanduser().resolve() / episode_id
+    image_dir = out_dir / "images"
+    image_dir.mkdir(parents=True, exist_ok=True)
+
+    task = args.instruction or (manifest_row or {}).get("task") or "pick up the block"
+    success = bool((manifest_row or {}).get("success", False))
+    rows = []
+    skipped = {"missing_action": 0, "missing_proprio": 0, "bad_image": 0}
+
+    for image_stamp, image_msg in images:
+        action_match = nearest(actions, image_stamp, args.max_sync_dt)
+        proprio_match = nearest(proprios, image_stamp, args.max_sync_dt)
+        if action_match is None:
+            skipped["missing_action"] += 1
+            continue
+        try:
+            bgr = image_to_bgr(image_msg)
+        except ValueError:
+            skipped["bad_image"] += 1
+            continue
+
+        step_id = len(rows)
+        image_name = f"{step_id:06d}.jpg"
+        cv2.imwrite(str(image_dir / image_name), bgr, [int(cv2.IMWRITE_JPEG_QUALITY), args.jpeg_quality])
+        action_stamp, action_payload = action_match
+        robot_match = nearest(robot_states, image_stamp, args.max_sync_dt)
+        gripper_match = nearest(gripper_states, image_stamp, args.max_sync_dt)
+        if proprio_match is not None:
+            proprio_stamp, proprio_payload = proprio_match
+            proprio = proprio_from_payload(proprio_payload)
+        elif robot_match is not None and gripper_match is not None:
+            proprio_stamp = robot_match[0]
+            proprio = proprio_from_robot_and_gripper(robot_match[1], gripper_match[1])
+        else:
+            skipped["missing_proprio"] += 1
+            continue
+        if len(proprio) != 8:
+            skipped["missing_proprio"] += 1
+            continue
+        row = {
+            "step_id": step_id,
+            "timestamp": image_stamp,
+            "image_path": f"images/{image_name}",
+            "instruction": task,
+            "proprio": proprio,
+            "action": action_from_payload(action_payload, step_dt),
+            "cartesian_velocity_command": cartesian_velocity_from_payload(action_payload),
+            "done": False,
+            "success": success,
+            "sync": {
+                "image_action_dt": round(image_stamp - action_stamp, 6),
+                "image_proprio_dt": round(image_stamp - proprio_stamp, 6),
+            },
+        }
+        if robot_match is not None:
+            robot_payload = robot_match[1]
+            row["q"] = robot_payload.get("q", [])
+            row["dq"] = robot_payload.get("dq", [])
+            row["ee_pose"] = robot_payload.get("ee_pose", {})
+        if gripper_match is not None:
+            row["gripper_state"] = gripper_match[1]
+        rows.append(row)
+
+    if rows:
+        rows[-1]["done"] = True
+
+    with (out_dir / "data.jsonl").open("w", encoding="utf-8") as stream:
+        for row in rows:
+            stream.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+    metadata = {
+        "episode_id": episode_id,
+        "source_bag": str(bag_dir),
+        "instruction": task,
+        "success": success,
+        "num_steps": len(rows),
+        "image_topic": args.image_topic,
+        "action_topic": args.action_topic,
+        "proprio_topic": args.proprio_topic,
+        "action_layout": ["dx", "dy", "dz", "drx", "dry", "drz", "gripper_action"],
+        "action_source": "cartesian velocity command integrated over one image step",
+        "action_dt_s": step_dt,
+        "raw_cartesian_velocity_layout": ["vx", "vy", "vz", "wx", "wy", "wz"],
+        "proprio_layout": [
+            "ee_x",
+            "ee_y",
+            "ee_z",
+            "ee_qx",
+            "ee_qy",
+            "ee_qz",
+            "ee_qw",
+            "gripper_width",
+        ],
+        "gripper_action_convention": "1=open, -1=close, 0=no-op",
+        "max_sync_dt_s": args.max_sync_dt,
+        "skipped": skipped,
+        "manifest": manifest_row or {},
+    }
+    write_metadata(out_dir / "metadata.json", metadata)
+    return metadata
+
+
+def discover_bags(input_path: Path) -> list[Path]:
+    input_path = input_path.expanduser().resolve()
+    if (input_path / "metadata.yaml").exists():
+        return [input_path]
+    return sorted(path for path in input_path.iterdir() if (path / "metadata.yaml").exists())
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--input", type=Path, default=Path("datasets/rosbags"))
+    parser.add_argument("--output-dir", type=Path, default=Path("datasets/openvla_intermediate"))
+    parser.add_argument("--instruction", default="")
+    parser.add_argument("--image-topic", default="/camera/image_raw")
+    parser.add_argument("--action-topic", default="/teleop/action_json")
+    parser.add_argument("--proprio-topic", default="/franka/proprio_json")
+    parser.add_argument("--robot-state-topic", default="/franka/robot_state_json")
+    parser.add_argument("--gripper-state-topic", default="/franka/gripper_state_json")
+    parser.add_argument("--max-sync-dt", type=float, default=0.15)
+    parser.add_argument("--default-action-hz", type=float, default=15.0)
+    parser.add_argument("--jpeg-quality", type=int, default=95)
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    bags = discover_bags(args.input)
+    if not bags:
+        raise SystemExit(f"no rosbag metadata.yaml found under {args.input}")
+    input_path = args.input.expanduser().resolve()
+    manifest_root = input_path if (input_path / "episodes.jsonl").exists() else input_path.parent
+    manifest = load_episode_manifest(manifest_root)
+    args.output_dir.expanduser().resolve().mkdir(parents=True, exist_ok=True)
+    summaries = []
+    for bag_dir in bags:
+        row = manifest.get(str(bag_dir.resolve()))
+        summary = convert_episode(args, bag_dir, row)
+        summaries.append(summary)
+        print(
+            f"{summary['episode_id']}: {summary['num_steps']} steps, "
+            f"success={summary['success']}, skipped={summary['skipped']}",
+            flush=True,
+        )
+    index_path = args.output_dir.expanduser().resolve() / "episodes.jsonl"
+    with index_path.open("w", encoding="utf-8") as stream:
+        for summary in summaries:
+            stream.write(json.dumps(summary, ensure_ascii=False, separators=(",", ":")) + "\n")
+    print(f"wrote {len(summaries)} episode(s) to {args.output_dir.expanduser().resolve()}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

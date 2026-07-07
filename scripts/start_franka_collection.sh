@@ -43,10 +43,10 @@ echo
 echo "Franka data collection launcher"
 echo
 echo "It will open 4 terminal windows:"
-echo "  1. camera    -> /camera/image_raw at ${CAMERA_WIDTH}x${CAMERA_HEIGHT} ${CAMERA_FPS} Hz"
-echo "  2. bridge    -> JSONL state/action bridge to ROS2 topics"
+echo "  1. camera    -> /camera/image_raw + /camera/camera_info at ${CAMERA_WIDTH}x${CAMERA_HEIGHT} ${CAMERA_FPS} Hz"
+echo "  2. bridge    -> 7D action, 8D proprio, state, gripper ROS2 topics"
 echo "  3. recorder  -> press z/x/c/v here to record episodes"
-echo "  4. control   -> type Y after safety check, then use keyboard to move the robot"
+echo "  4. control   -> use keyboard to move the robot"
 echo
 echo "Recorder keys:"
 echo "  z  start episode"
@@ -55,13 +55,14 @@ echo "  c  stop and mark failure"
 echo "  v  quit recorder"
 echo
 echo "Robot control keys:"
-echo "  w/s  +X/-X      a/d  +Y/-Y      r/f  +Z/-Z"
+echo "  w/s  -X/+X      a/d  -Y/+Y      r/f  +Z/-Z"
 echo "  j/l  rotate gripper around its own tool Z axis"
+echo "  h    home gripper"
 echo "  [/]  close/open gripper step"
-echo "  g    grasp      o    open       t    safe lift"
-echo "  space stop      q    quit"
+echo "  g    grasp      o    open       t    safe lift       p reset"
+echo "  space stop      q    open gripper and quit"
 echo
-echo "Before typing Y in the control window, confirm:"
+echo "Before using the control window, confirm:"
 echo "  - Franka Desk is Ready and FCI is active"
 echo "  - workspace is clear"
 echo "  - emergency stop is reachable"
@@ -96,7 +97,7 @@ CAMERA_CMD="$COMMON; ros2 run franka_data_collection opencv_camera_publisher --c
 
 BRIDGE_CMD="$COMMON; mkdir -p datasets/live; ros2 run franka_data_collection state_jsonl_bridge --state-jsonl '$STATE_JSONL'"
 
-RECORDER_CMD="$COMMON; ros2 run franka_data_collection episode_bag_recorder --task '$TASK' --output-dir '$OUTPUT_DIR' --topics /camera/image_raw /joint_states /teleop/action_json /franka/robot_state_json /franka/gripper_state_json"
+RECORDER_CMD="$COMMON; ros2 run franka_data_collection episode_bag_recorder --task '$TASK' --output-dir '$OUTPUT_DIR' --topics /camera/image_raw /camera/camera_info /joint_states /teleop/action_json /franka/ee_pose_json /franka/proprio_json /franka/robot_state_json /franka/gripper_state_json"
 
 CONTROL_CMD="cd '$ROOT_DIR'; mkdir -p datasets/live; sudo safe_controls/build/keyboard_cartesian_velocity '$ROBOT_HOST' '$LINEAR_SPEED' '$WATCHDOG_MS' '$PAYLOAD_MASS' '$INPUT_DEVICE' '$STATE_JSONL'"
 

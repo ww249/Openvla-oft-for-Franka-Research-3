@@ -7,6 +7,7 @@
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -106,10 +107,23 @@ class StateJsonlWriter {
     out_.precision(9);
     std::cout << "State JSONL: " << path << " at " << (1.0 / kStateLogPeriodSeconds)
               << " Hz\n";
+    writer_thread_ = std::thread([this]() { writerLoop(); });
+  }
+
+  StateJsonlWriter(const StateJsonlWriter&) = delete;
+  StateJsonlWriter& operator=(const StateJsonlWriter&) = delete;
+
+  ~StateJsonlWriter() {
+    stop_.store(true);
+    if (writer_thread_.joinable()) {
+      writer_thread_.join();
+    }
+    writeLatestIfDirty();
   }
 
   void maybeWrite(const franka::RobotState& state,
                   const std::array<double, 6>& command,
+                  double gripper_action,
                   double gripper_width,
                   bool gripper_grasped,
                   bool carrying_object,
@@ -123,23 +137,86 @@ class StateJsonlWriter {
     }
     elapsed_ = 0.0;
 
-    out_ << "{\"stamp\":" << epochSeconds() << ",\"q\":";
-    writeArray(out_, state.q);
-    out_ << ",\"dq\":";
-    writeArray(out_, state.dq);
-    out_ << ",\"O_T_EE\":";
-    writeArray(out_, state.O_T_EE);
-    out_ << ",\"cartesian_velocity_command\":";
-    writeArray(out_, command);
-    out_ << ",\"gripper_width\":" << gripper_width
-         << ",\"gripper_is_grasped\":" << (gripper_grasped ? "true" : "false")
-         << ",\"carrying_object\":" << (carrying_object ? "true" : "false") << "}\n";
-    out_.flush();
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+      return;
+    }
+    latest_ = Snapshot{
+        epochSeconds(),
+        state.q,
+        state.dq,
+        state.O_T_EE,
+        command,
+        gripper_action,
+        gripper_width,
+        gripper_grasped,
+        carrying_object,
+    };
+    dirty_ = true;
   }
 
  private:
+  struct Snapshot {
+    double stamp{0.0};
+    std::array<double, 7> q{};
+    std::array<double, 7> dq{};
+    std::array<double, 16> O_T_EE{};
+    std::array<double, 6> command{};
+    double gripper_action{0.0};
+    double gripper_width{0.0};
+    bool gripper_grasped{false};
+    bool carrying_object{false};
+  };
+
+  void writerLoop() {
+    while (!stop_.load()) {
+      std::this_thread::sleep_for(std::chrono::duration<double>(kStateLogPeriodSeconds));
+      writeLatestIfDirty();
+    }
+  }
+
+  void writeLatestIfDirty() {
+    if (!out_) {
+      return;
+    }
+    Snapshot snapshot;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!dirty_) {
+        return;
+      }
+      snapshot = latest_;
+      dirty_ = false;
+    }
+
+    out_ << "{\"stamp\":" << snapshot.stamp << ",\"q\":";
+    writeArray(out_, snapshot.q);
+    out_ << ",\"dq\":";
+    writeArray(out_, snapshot.dq);
+    out_ << ",\"O_T_EE\":";
+    writeArray(out_, snapshot.O_T_EE);
+    out_ << ",\"cartesian_velocity_command\":";
+    writeArray(out_, snapshot.command);
+    out_ << ",\"gripper_action\":" << snapshot.gripper_action << ",\"action_command\":[";
+    for (size_t i = 0; i < snapshot.command.size(); ++i) {
+      if (i != 0) {
+        out_ << ',';
+      }
+      out_ << snapshot.command[i];
+    }
+    out_ << ',' << snapshot.gripper_action << ']';
+    out_ << ",\"gripper_width\":" << snapshot.gripper_width
+         << ",\"gripper_is_grasped\":" << (snapshot.gripper_grasped ? "true" : "false")
+         << ",\"carrying_object\":" << (snapshot.carrying_object ? "true" : "false") << "}\n";
+  }
+
   std::ofstream out_;
   double elapsed_{0.0};
+  std::mutex mutex_;
+  Snapshot latest_;
+  bool dirty_{false};
+  std::atomic<bool> stop_{false};
+  std::thread writer_thread_;
 };
 
 class RawTerminal {
@@ -623,6 +700,7 @@ int main(int argc, char** argv) {
     std::atomic<bool> latched_mode{false};
     std::atomic<bool> evdev_mode_active{false};
     std::atomic<bool> gripper_busy{false};
+    std::atomic<double> gripper_action{0.0};
     std::thread gripper_thread;
     std::atomic<bool> drain_terminal{!input_device.empty()};
 
@@ -640,22 +718,27 @@ int main(int argc, char** argv) {
            &lift_requested,
            &gripper_width,
            &gripper_is_grasped,
+           &gripper_action,
            key]() {
         try {
           if (key == '[' || key == ']') {
             const double delta_width = key == '[' ? -kDefaultGripperStep : kDefaultGripperStep;
+            gripper_action.store(key == '[' ? -1.0 : 1.0);
             runGripperStep(gripper, delta_width);
           } else if (key == 'g') {
+            gripper_action.store(-1.0);
             const bool grasped = runGripperGrasp(gripper);
             carrying_object.store(grasped);
             if (grasped) {
               lift_requested.store(true);
             }
           } else if (key == 'h') {
+            gripper_action.store(0.0);
             if (runGripperHoming(gripper)) {
               carrying_object.store(false);
             }
           } else {
+            gripper_action.store(1.0);
             if (runGripperOpen(gripper)) {
               carrying_object.store(false);
             }
@@ -668,6 +751,7 @@ int main(int argc, char** argv) {
         } catch (const std::exception& e) {
           std::cerr << "gripper error: " << e.what() << "\n";
         }
+        gripper_action.store(0.0);
         gripper_busy.store(false);
       });
     };
@@ -987,6 +1071,7 @@ int main(int argc, char** argv) {
         }
         state_writer.maybeWrite(state,
                                 command,
+                                gripper_action.load(),
                                 gripper_width.load(),
                                 gripper_is_grasped.load(),
                                 carrying_object.load(),

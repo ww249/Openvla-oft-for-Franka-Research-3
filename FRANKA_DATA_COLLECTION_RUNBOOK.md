@@ -29,6 +29,52 @@ safe_controls/build/read_state_once 192.168.0.110
 python3 robot_runtime/camera_probe.py --devices 4 --width 1280 --height 720 --warmup 2 --save-dir captures_probe_external
 ```
 
+## OpenVLA-OFT 采集目标
+
+当前采集目标是后续用于 OpenVLA-OFT 微调：
+
+```text
+单第三视角 RGB 图像 + 语言指令 + proprio -> action chunk
+```
+
+第一版数据格式固定为：
+
+```text
+图像:      /camera/image_raw，1280x720，15 Hz，rgb8
+proprio:   8 维 [ee_x, ee_y, ee_z, ee_qx, ee_qy, ee_qz, ee_qw, gripper_width]
+action:    7 维 [dx, dy, dz, drx, dry, drz, gripper_action]
+语言指令:  每条 episode 的 --task
+```
+
+采集时 rosbag 里记录的是控制程序真实发出的笛卡尔速度命令：
+
+```text
+/teleop/action_json: [vx, vy, vz, wx, wy, wz, gripper_action]
+```
+
+后处理转换时会自动把速度命令按图像 step 时间积分成 OpenVLA 训练用的 delta action：
+
+```text
+[dx, dy, dz, drx, dry, drz, gripper_action]
+```
+
+`gripper_action` 约定必须全程一致：
+
+```text
+1  = open
+-1 = close / grasp
+0  = no-op
+```
+
+每条 episode 都会保存：
+
+```text
+datasets/rosbags/<episode_id>/
+  metadata.yaml   rosbag2 自动元数据
+  metadata.json   任务、相机、成功标记、topic 摘要
+  *.db3           rosbag 数据
+```
+
 ## 终端 1：启动相机
 
 ```bash
@@ -70,8 +116,26 @@ ros2 run franka_data_collection state_jsonl_bridge \
 ```text
 /joint_states
 /teleop/action_json
+/franka/ee_pose_json
+/franka/proprio_json
 /franka/robot_state_json
 /franka/gripper_state_json
+```
+
+其中 OpenVLA-OFT 训练最直接使用：
+
+```text
+/camera/image_raw        第三视角 RGB 图像
+/teleop/action_json      7 维动作 [vx, vy, vz, wx, wy, wz, gripper_action]
+/franka/proprio_json     8 维 proprio [ee_x, ee_y, ee_z, ee_qx, ee_qy, ee_qz, ee_qw, gripper_width]
+```
+
+`gripper_action` 约定为：
+
+```text
+1  = open
+-1 = close / grasp
+0  = no-op
 ```
 
 ## 终端 3：启动 episode 录制器
@@ -86,8 +150,11 @@ ros2 run franka_data_collection episode_bag_recorder \
   --output-dir datasets/rosbags \
   --topics \
   /camera/image_raw \
+  /camera/camera_info \
   /joint_states \
   /teleop/action_json \
+  /franka/ee_pose_json \
+  /franka/proprio_json \
   /franka/robot_state_json \
   /franka/gripper_state_json
 ```
@@ -150,7 +217,7 @@ safe_controls/config/franka_reset_default_q.txt
 当前默认关节角是：
 
 ```text
-[1.211700, 0.008641, 0.030189, -2.443350, -0.074370, 2.427040, 2.160040]
+[2.217270, -0.005859, 0.030207, -2.471940, 0.000246, 2.462540, -0.070429]
 ```
 
 执行 reset 有两种方式。
@@ -214,11 +281,350 @@ tail -1 datasets/rosbags/episodes.jsonl
 
 ```text
 /camera/image_raw
+/camera/camera_info
 /joint_states
 /teleop/action_json
+/franka/ee_pose_json
+/franka/proprio_json
 /franka/robot_state_json
 /franka/gripper_state_json
 ```
+
+关键 topic 说明：
+
+```text
+/camera/image_raw          RGB 图像
+/camera/camera_info        相机尺寸/时间戳信息
+/joint_states              7 个关节角和速度
+/teleop/action_json        真实控制动作，7 维
+/franka/ee_pose_json       末端位置 + 四元数
+/franka/proprio_json       OpenVLA 直接使用的 8 维 proprio
+/franka/robot_state_json   原始 Franka 状态，含 q/dq/O_T_EE
+/franka/gripper_state_json 夹爪宽度、grasp 状态、carry 状态
+```
+
+## 回放查看录制数据
+
+`ros2 bag play` 默认播完一次就结束。如果要反复看同一条 episode，加 `--loop`。
+
+终端 1：循环播放某条 bag：
+
+```bash
+cd ~/Codes/Franka
+source /opt/ros/humble/setup.bash
+source ros2_ws/install/setup.bash
+
+ros2 bag play --loop datasets/rosbags/20260707_173751_pick_up_the_block
+```
+
+如果要播放最新一条：
+
+```bash
+cd ~/Codes/Franka
+source /opt/ros/humble/setup.bash
+source ros2_ws/install/setup.bash
+
+latest="$(ls -td datasets/rosbags/20* | head -1)"
+echo "$latest"
+ros2 bag play --loop "$latest"
+```
+
+终端 2：查看视频画面：
+
+```bash
+source /opt/ros/humble/setup.bash
+ros2 run rqt_image_view rqt_image_view /camera/image_raw
+```
+
+如果 `rqt_image_view` 没有直接打开，也可以启动通用 rqt：
+
+```bash
+source /opt/ros/humble/setup.bash
+ros2 run rqt_gui rqt_gui
+```
+
+然后在界面里选择：
+
+```text
+Plugins -> Visualization -> Image View
+```
+
+再选择 `/camera/image_raw`。
+
+终端 3：查看动作、proprio、末端位姿和夹爪状态：
+
+```bash
+source /opt/ros/humble/setup.bash
+
+ros2 topic echo /teleop/action_json
+```
+
+```bash
+ros2 topic echo /franka/proprio_json
+```
+
+```bash
+ros2 topic echo /franka/ee_pose_json
+```
+
+```bash
+ros2 topic echo /franka/gripper_state_json
+```
+
+```bash
+ros2 topic echo /joint_states
+```
+
+如果输出太快，可以只看一条：
+
+```bash
+ros2 topic echo --once /teleop/action_json
+ros2 topic echo --once /franka/proprio_json
+ros2 topic echo --once /franka/gripper_state_json
+```
+
+也可以检查回放时的 topic 频率：
+
+```bash
+ros2 topic hz /camera/image_raw
+ros2 topic hz /teleop/action_json
+ros2 topic hz /franka/proprio_json
+```
+
+推荐重点看：
+
+```text
+/camera/image_raw      画面里夹爪、物体、目标区域是否完整
+/teleop/action_json    action 是否有 7 维，gripper_action 是否符合 1/-1/0 约定
+/franka/proprio_json   proprio 是否有 8 维
+/franka/gripper_state_json  抓取时 width/is_grasped/carrying_object 是否合理
+```
+
+## 转换为 OpenVLA-OFT 中间格式
+
+采集完成后，运行：
+
+```bash
+cd ~/Codes/Franka
+source /opt/ros/humble/setup.bash
+source ros2_ws/install/setup.bash
+
+ros2 run franka_data_collection convert_rosbag_to_openvla \
+  --input datasets/rosbags \
+  --output-dir datasets/openvla_intermediate
+```
+
+输出结构：
+
+```text
+datasets/openvla_intermediate/
+  20260707_153012_pick_up_the_block/
+    images/
+      000000.jpg
+      000001.jpg
+    data.jsonl
+    metadata.json
+  episodes.jsonl
+```
+
+`data.jsonl` 每一行是一个训练 step：
+
+```text
+image_t + proprio_t + instruction -> action_t
+```
+
+转换器会把控制程序记录的笛卡尔速度命令积分成每个图像 step 的 delta pose：
+
+```text
+action = [dx, dy, dz, drx, dry, drz, gripper_action]
+```
+
+同时保留调试字段：
+
+```text
+cartesian_velocity_command = [vx, vy, vz, wx, wy, wz]
+```
+
+字段包含：
+
+```text
+step_id
+timestamp
+image_path
+instruction
+proprio      8 维
+action       7 维
+done
+success
+q / dq / ee_pose / gripper_state  调试用附加字段
+```
+
+如果只想转换最新一条：
+
+```bash
+latest="$(ls -td datasets/rosbags/20* | head -1)"
+ros2 run franka_data_collection convert_rosbag_to_openvla \
+  --input "$latest" \
+  --output-dir datasets/openvla_intermediate
+```
+
+转换完成后检查最新输出：
+
+```bash
+latest_openvla="$(ls -td datasets/openvla_intermediate/20* | head -1)"
+echo "$latest_openvla"
+cat "$latest_openvla/metadata.json" | head -80
+python3 - <<'PY'
+import json
+from pathlib import Path
+p = Path("datasets/openvla_intermediate")
+ep = sorted([x for x in p.iterdir() if x.is_dir()])[-1]
+lines = (ep / "data.jsonl").read_text().splitlines()
+first = json.loads(lines[0])
+last = json.loads(lines[-1])
+print("episode:", ep.name)
+print("steps:", len(lines))
+print("proprio_len:", len(first["proprio"]))
+print("action_len:", len(first["action"]))
+print("done_first:", first["done"])
+print("done_last:", last["done"])
+print("first_image:", first["image_path"])
+print("first_action:", first["action"])
+PY
+```
+
+正常结果应该满足：
+
+```text
+steps > 0
+proprio_len = 8
+action_len = 7
+done_first = False
+done_last = True
+```
+
+如果 `metadata.json` 里 `skipped.missing_action` 很大，说明控制日志和相机对齐不好，或者控制程序没有正常写入 `datasets/live/franka_fci_state.jsonl`。
+
+如果 `skipped.missing_proprio` 大于 0，说明 `/franka/proprio_json` 没录到，或者状态桥接没有正常运行。转换器会尽量从 `/franka/robot_state_json` 和 `/franka/gripper_state_json` 兜底合成 proprio，但新采集数据仍然应该直接录到 `/franka/proprio_json`。
+
+## 查看转换后的 OpenVLA 数据
+
+转换完成后，可以直接查看图片、JSONL 和生成预览视频。
+
+查看一条转换后的 metadata 和第一步数据：
+
+```bash
+cd ~/Codes/Franka
+
+ep=datasets/openvla_intermediate/20260707_173751_pick_up_the_block
+
+cat "$ep/metadata.json"
+head -1 "$ep/data.jsonl" | python3 -m json.tool
+```
+
+打开第一张图：
+
+```bash
+xdg-open "$ep/images/000000.jpg"
+```
+
+生成 15Hz 预览视频：
+
+```bash
+ffmpeg -y -framerate 15 \
+  -i "$ep/images/%06d.jpg" \
+  -c:v libx264 \
+  -pix_fmt yuv420p \
+  "$ep/replay.mp4"
+
+xdg-open "$ep/replay.mp4"
+```
+
+如果要给最新转换的 episode 生成视频：
+
+```bash
+cd ~/Codes/Franka
+
+ep="$(ls -td datasets/openvla_intermediate/20* | head -1)"
+echo "$ep"
+
+ffmpeg -y -framerate 15 \
+  -i "$ep/images/%06d.jpg" \
+  -c:v libx264 \
+  -pix_fmt yuv420p \
+  "$ep/replay.mp4"
+
+xdg-open "$ep/replay.mp4"
+```
+
+## 使用数据浏览 UI
+
+如果不想在多个终端里手动运行 `ros2 bag info`、`rqt_image_view`、`topic echo` 和 `ffmpeg`，可以启动本地 Web UI：
+
+```bash
+cd ~/Codes/Franka
+python3 scripts/franka_data_browser.py
+```
+
+终端会显示：
+
+```text
+Franka data browser: http://127.0.0.1:7860
+```
+
+然后用浏览器打开：
+
+```text
+http://127.0.0.1:7860
+```
+
+UI 支持：
+
+```text
+左侧选择 episode
+查看 success / failure 标记
+查看 raw bag 时长、大小、图像帧数
+查看每个 topic 的消息数、频率、类型
+查看 metadata.json 和 rosbag 日志
+一键转换当前 episode 为 OpenVLA 中间格式
+查看每个 step 的 image / action / proprio / gripper_state
+拖动滑条逐帧看图像
+点击播放按 15Hz 浏览图像序列
+一键生成 replay.mp4
+在页面内播放 replay.mp4
+```
+
+注意：
+
+```text
+UI 只读取 datasets/rosbags 和 datasets/openvla_intermediate
+点击“转换当前”会调用 convert_rosbag_to_openvla
+点击“生成视频”会调用 ffmpeg
+如果端口 7860 被占用，可以换端口：
+```
+
+```bash
+python3 scripts/franka_data_browser.py --port 7861
+```
+
+## OpenVLA 数据质量检查
+
+每采完一批数据，至少检查下面这些项：
+
+```text
+[ ] rosbag 每条 episode 都包含 8 个必录 topic
+[ ] /camera/image_raw 平均帧率接近 15 Hz
+[ ] 图像里夹爪、物体、目标区域全程不出画
+[ ] metadata.json 的 success 标记正确
+[ ] 转换后 data.jsonl 的 step 数大于 0
+[ ] proprio 是 8 维
+[ ] action 是 7 维
+[ ] gripper_action 方向一致：1=open，-1=close
+[ ] done 只在最后一步为 True
+[ ] action 没有异常大值
+```
+
+第一批建议先采 `30-50` 条成功轨迹，不要一开始就大范围随机化。相机位置、曝光、白平衡、桌面背景尽量固定。
 
 ## 常见问题
 

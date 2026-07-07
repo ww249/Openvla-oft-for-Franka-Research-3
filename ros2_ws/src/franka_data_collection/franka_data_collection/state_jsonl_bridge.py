@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import math
 from pathlib import Path
 
 import rclpy
@@ -18,6 +19,8 @@ class StateJsonlBridge(Node):
         self.action_pub = self.create_publisher(String, args.action_topic, 10)
         self.robot_pub = self.create_publisher(String, args.robot_state_topic, 10)
         self.gripper_pub = self.create_publisher(String, args.gripper_state_topic, 10)
+        self.ee_pose_pub = self.create_publisher(String, args.ee_pose_topic, 10)
+        self.proprio_pub = self.create_publisher(String, args.proprio_topic, 10)
         self.joint_pub = self.create_publisher(JointState, args.joint_state_topic, 10)
         self.timer = self.create_timer(1.0 / args.publish_rate_hz, self.publish_new_rows)
         self.get_logger().info(f"bridging state JSONL: {self.path}")
@@ -45,12 +48,59 @@ class StateJsonlBridge(Node):
             self.get_logger().warning(f"failed to read {self.path}: {exc}")
         return rows
 
+    @staticmethod
+    def pose_from_transform(values: list[float]) -> dict:
+        if len(values) != 16:
+            return {"position": [], "quaternion_xyzw": []}
+        # libfranka O_T_EE is column-major. Translation is indices 12..14.
+        r00, r01, r02 = values[0], values[4], values[8]
+        r10, r11, r12 = values[1], values[5], values[9]
+        r20, r21, r22 = values[2], values[6], values[10]
+        trace = r00 + r11 + r22
+        if trace > 0.0:
+            s = math.sqrt(trace + 1.0) * 2.0
+            qw = 0.25 * s
+            qx = (r21 - r12) / s
+            qy = (r02 - r20) / s
+            qz = (r10 - r01) / s
+        elif r00 > r11 and r00 > r22:
+            s = math.sqrt(1.0 + r00 - r11 - r22) * 2.0
+            qw = (r21 - r12) / s
+            qx = 0.25 * s
+            qy = (r01 + r10) / s
+            qz = (r02 + r20) / s
+        elif r11 > r22:
+            s = math.sqrt(1.0 + r11 - r00 - r22) * 2.0
+            qw = (r02 - r20) / s
+            qx = (r01 + r10) / s
+            qy = 0.25 * s
+            qz = (r12 + r21) / s
+        else:
+            s = math.sqrt(1.0 + r22 - r00 - r11) * 2.0
+            qw = (r10 - r01) / s
+            qx = (r02 + r20) / s
+            qy = (r12 + r21) / s
+            qz = 0.25 * s
+        norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+        if norm > 0.0:
+            qx, qy, qz, qw = qx / norm, qy / norm, qz / norm, qw / norm
+        return {
+            "position": [float(values[12]), float(values[13]), float(values[14])],
+            "quaternion_xyzw": [float(qx), float(qy), float(qz), float(qw)],
+        }
+
     def publish_new_rows(self) -> None:
         for row in self.read_new_rows():
             stamp = self.get_clock().now().to_msg()
             q = [float(value) for value in row.get("q", [])]
             dq = [float(value) for value in row.get("dq", [])]
             command = [float(value) for value in row.get("cartesian_velocity_command", [])]
+            gripper_action = float(row.get("gripper_action", 0.0))
+            action = [float(value) for value in row.get("action_command", [])]
+            if not action:
+                action = command + [gripper_action]
+            transform = [float(value) for value in row.get("O_T_EE", [])]
+            pose = self.pose_from_transform(transform)
 
             if q:
                 joint = JointState()
@@ -64,7 +114,8 @@ class StateJsonlBridge(Node):
                 "stamp": row.get("stamp"),
                 "q": q,
                 "dq": dq,
-                "O_T_EE": row.get("O_T_EE", []),
+                "O_T_EE": transform,
+                "ee_pose": pose,
                 "source": "safe_controls_state_jsonl",
             }
             robot_msg = String()
@@ -82,12 +133,48 @@ class StateJsonlBridge(Node):
             gripper_msg.data = json.dumps(gripper_payload, separators=(",", ":"))
             self.gripper_pub.publish(gripper_msg)
 
+            ee_pose_payload = {
+                "stamp": row.get("stamp"),
+                "position": pose["position"],
+                "quaternion_xyzw": pose["quaternion_xyzw"],
+                "frame_id": "fr3_link0",
+                "source": "safe_controls_state_jsonl",
+            }
+            ee_pose_msg = String()
+            ee_pose_msg.data = json.dumps(ee_pose_payload, separators=(",", ":"))
+            self.ee_pose_pub.publish(ee_pose_msg)
+
+            proprio = []
+            if pose["position"] and pose["quaternion_xyzw"]:
+                proprio = pose["position"] + pose["quaternion_xyzw"] + [gripper_payload["width"]]
+            proprio_msg = String()
+            proprio_msg.data = json.dumps(
+                {
+                    "stamp": row.get("stamp"),
+                    "proprio": proprio,
+                    "layout": [
+                        "ee_x",
+                        "ee_y",
+                        "ee_z",
+                        "ee_qx",
+                        "ee_qy",
+                        "ee_qz",
+                        "ee_qw",
+                        "gripper_width",
+                    ],
+                    "source": "safe_controls_state_jsonl",
+                },
+                separators=(",", ":"),
+            )
+            self.proprio_pub.publish(proprio_msg)
+
             action_msg = String()
             action_msg.data = json.dumps(
                 {
                     "stamp": row.get("stamp"),
-                    "action": command,
+                    "action": action,
                     "cartesian_velocity": command,
+                    "gripper_action": gripper_action,
                     "gripper_width": gripper_payload["width"],
                     "gripper_is_grasped": gripper_payload["is_grasped"],
                     "source": "safe_controls_state_jsonl",
@@ -110,6 +197,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--action-topic", default="/teleop/action_json")
     parser.add_argument("--robot-state-topic", default="/franka/robot_state_json")
     parser.add_argument("--gripper-state-topic", default="/franka/gripper_state_json")
+    parser.add_argument("--ee-pose-topic", default="/franka/ee_pose_json")
+    parser.add_argument("--proprio-topic", default="/franka/proprio_json")
     return parser.parse_args()
 
 

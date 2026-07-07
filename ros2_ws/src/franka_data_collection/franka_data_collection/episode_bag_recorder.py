@@ -16,14 +16,14 @@ import yaml
 
 
 DEFAULT_TOPICS = [
+    "/camera/image_raw",
+    "/camera/camera_info",
     "/joint_states",
-    "/tf",
-    "/tf_static",
-    "/camera/color/image_raw",
-    "/camera/color/camera_info",
-    "/servo_node/delta_twist_cmds",
-    "/teleop/action_cmd",
-    "/teleop/episode_event",
+    "/teleop/action_json",
+    "/franka/ee_pose_json",
+    "/franka/proprio_json",
+    "/franka/robot_state_json",
+    "/franka/gripper_state_json",
 ]
 
 
@@ -41,6 +41,8 @@ REQUIRED_TOPIC_WARNINGS = {
     "/camera/image_raw": "相机图像",
     "/joint_states": "关节状态",
     "/teleop/action_json": "动作 JSON",
+    "/franka/ee_pose_json": "末端位姿 JSON",
+    "/franka/proprio_json": "OpenVLA proprio JSON",
     "/franka/robot_state_json": "Franka 机器人状态",
     "/franka/gripper_state_json": "夹爪状态",
 }
@@ -149,6 +151,8 @@ def print_bag_summary(summary: dict, requested_topics: list[str]) -> None:
         print("  metadata.yaml 未生成，bag 可能没有正常关闭。", flush=True)
         if summary.get("error"):
             print(f"  错误: {summary['error']}", flush=True)
+        if summary.get("rosbag_log"):
+            print(f"  rosbag 日志: {summary['rosbag_log']}", flush=True)
         return
 
     duration_s = float(summary.get("duration_s", 0.0))
@@ -179,6 +183,12 @@ class EpisodeRecorder:
         self.task = args.task
         self.topics = args.topics
         self.storage = args.storage
+        self.camera_device = args.camera_device
+        self.camera_resolution = args.camera_resolution
+        self.camera_fps = args.camera_fps
+        self.control_rate_hz = args.control_rate_hz
+        self.operator = args.operator
+        self.notes = args.notes
         self.process: subprocess.Popen | None = None
         self.current: dict | None = None
         self.started_monotonic: float | None = None
@@ -208,6 +218,7 @@ class EpisodeRecorder:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         episode_id = f"{timestamp}_{safe_name(self.task)[:40] or 'task'}"
         bag_dir = self.output_dir / episode_id
+        log_path = self.output_dir / f"{episode_id}.rosbag.log"
         command = [
             "ros2",
             "bag",
@@ -218,17 +229,20 @@ class EpisodeRecorder:
             str(bag_dir),
             *self.topics,
         ]
+        log_stream = log_path.open("w", encoding="utf-8")
         self.process = subprocess.Popen(
             command,
             preexec_fn=os.setsid,
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=log_stream,
+            stderr=subprocess.STDOUT,
         )
+        log_stream.close()
         self.current = {
             "episode_id": episode_id,
             "task": self.task,
             "bag_dir": str(bag_dir),
+            "rosbag_log": str(log_path),
             "topics": self.topics,
             "storage": self.storage,
             "started_at": utc_now(),
@@ -237,11 +251,13 @@ class EpisodeRecorder:
         self.started_monotonic = time.monotonic()
         print(f"已开始录制: {episode_id}", flush=True)
         print(f"bag 目录: {bag_dir}", flush=True)
+        print(f"rosbag 日志: {log_path}", flush=True)
         print("提示: 完成后按 x 标记成功，按 c 标记失败。", flush=True)
         time.sleep(0.5)
         return_code = self.process.poll()
         if return_code is not None:
             print(f"ros2 bag record 启动失败，退出码: {return_code}", flush=True)
+            print(f"请查看日志: {log_path}", flush=True)
             self.process = None
             self.current = None
 
@@ -271,7 +287,9 @@ class EpisodeRecorder:
         if self.started_monotonic is not None:
             self.current["wall_duration_s"] = round(time.monotonic() - self.started_monotonic, 3)
         summary = read_bag_summary(Path(self.current["bag_dir"]))
+        summary["rosbag_log"] = self.current.get("rosbag_log")
         self.current["summary"] = summary
+        self.write_episode_metadata(success=bool(success), summary=summary)
         with self.manifest_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(self.current, ensure_ascii=False) + "\n")
         print(f"已停止录制: {self.current['episode_id']}，success={success}", flush=True)
@@ -279,6 +297,40 @@ class EpisodeRecorder:
         self.process = None
         self.current = None
         self.started_monotonic = None
+
+    def write_episode_metadata(self, success: bool | None, summary: dict | None) -> None:
+        if self.current is None:
+            return
+        bag_dir = Path(self.current["bag_dir"])
+        if not bag_dir.exists():
+            return
+        metadata = {
+            "episode_id": self.current["episode_id"],
+            "task_name": safe_name(self.task),
+            "instruction": self.task,
+            "success": success,
+            "camera_device": self.camera_device,
+            "camera_resolution": self.camera_resolution,
+            "camera_fps": self.camera_fps,
+            "camera_format": "MJPG",
+            "robot": "Franka Research 3",
+            "gripper": "Franka Hand",
+            "control_rate_hz": self.control_rate_hz,
+            "operator": self.operator,
+            "notes": self.notes,
+            "topics": self.topics,
+            "started_at": self.current.get("started_at"),
+            "stopped_at": self.current.get("stopped_at"),
+            "summary": summary,
+        }
+        try:
+            bag_dir.mkdir(parents=True, exist_ok=True)
+            (bag_dir / "metadata.json").write_text(
+                json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            print(f"metadata.json 写入失败: {exc}", flush=True)
 
     def close(self) -> None:
         if self.process is not None:
@@ -291,6 +343,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--task", required=True)
     parser.add_argument("--storage", default="sqlite3", choices=["sqlite3", "mcap"])
     parser.add_argument("--topics", nargs="+", default=DEFAULT_TOPICS)
+    parser.add_argument("--camera-device", default="/dev/video4")
+    parser.add_argument("--camera-resolution", default="1280x720")
+    parser.add_argument("--camera-fps", type=float, default=15.0)
+    parser.add_argument("--control-rate-hz", type=float, default=15.0)
+    parser.add_argument("--operator", default="ww")
+    parser.add_argument("--notes", default="")
     return parser.parse_args()
 
 

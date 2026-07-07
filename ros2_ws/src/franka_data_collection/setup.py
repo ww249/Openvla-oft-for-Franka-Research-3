@@ -25,6 +25,7 @@ setup(
             "episode_bag_recorder = franka_data_collection.episode_bag_recorder:main",
             "opencv_camera_publisher = franka_data_collection.opencv_camera_publisher:main",
             "state_jsonl_bridge = franka_data_collection.state_jsonl_bridge:main",
+            "convert_rosbag_to_openvla = franka_data_collection.convert_rosbag_to_openvla:main",
         ],
     },
 )

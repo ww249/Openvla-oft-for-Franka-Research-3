@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 import rclpy
 from rclpy.node import Node
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import CameraInfo, Image
 
 
 class OpenCVCameraPublisher(Node):
@@ -16,6 +16,7 @@ class OpenCVCameraPublisher(Node):
         self.frame_id = args.frame_id
         self.encoding = args.encoding
         self.publisher = self.create_publisher(Image, args.topic, 10)
+        self.camera_info_publisher = self.create_publisher(CameraInfo, args.camera_info_topic, 10)
         self.cap = cv2.VideoCapture(self.camera, cv2.CAP_V4L2)
         if not self.cap.isOpened():
             raise RuntimeError(f"failed to open /dev/video{self.camera}")
@@ -48,6 +49,12 @@ class OpenCVCameraPublisher(Node):
         data.frombytes(image.tobytes())
         msg.data = data
         self.publisher.publish(msg)
+        info = CameraInfo()
+        info.header = msg.header
+        info.width = msg.width
+        info.height = msg.height
+        info.distortion_model = "plumb_bob"
+        self.camera_info_publisher.publish(info)
 
     def destroy_node(self) -> bool:
         if hasattr(self, "cap"):
@@ -59,6 +66,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--camera", type=int, default=4)
     parser.add_argument("--topic", default="/camera/image_raw")
+    parser.add_argument("--camera-info-topic", default="/camera/camera_info")
     parser.add_argument("--frame-id", default="external_camera")
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)

@@ -1,0 +1,644 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+
+HTML = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Franka 数据回放</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f6f7f9;
+      --panel: #ffffff;
+      --text: #1c2024;
+      --muted: #68707d;
+      --line: #d8dde6;
+      --accent: #0f766e;
+      --bad: #b42318;
+      --ok: #067647;
+      --warn: #b54708;
+      font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    body { margin: 0; background: var(--bg); color: var(--text); }
+    header { height: 48px; display: flex; align-items: center; gap: 12px; padding: 0 18px; border-bottom: 1px solid var(--line); background: var(--panel); }
+    header h1 { font-size: 17px; margin: 0; font-weight: 650; }
+    header button, .button { border: 1px solid var(--line); background: #fff; color: var(--text); height: 30px; padding: 0 10px; border-radius: 6px; cursor: pointer; }
+    header button.primary, .button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+    main { display: grid; grid-template-columns: 330px minmax(0, 1fr); min-height: calc(100vh - 49px); }
+    aside { border-right: 1px solid var(--line); background: var(--panel); overflow: auto; }
+    .filters { padding: 12px; display: flex; gap: 8px; border-bottom: 1px solid var(--line); }
+    .filters input { flex: 1; height: 30px; border: 1px solid var(--line); border-radius: 6px; padding: 0 8px; }
+    .episode { padding: 10px 12px; border-bottom: 1px solid var(--line); cursor: pointer; }
+    .episode:hover { background: #f2f5f7; }
+    .episode.active { background: #e7f3f1; border-left: 4px solid var(--accent); padding-left: 8px; }
+    .episode .id { font-size: 13px; font-weight: 650; word-break: break-all; }
+    .episode .meta { margin-top: 5px; display: flex; flex-wrap: wrap; gap: 6px; color: var(--muted); font-size: 12px; }
+    .tag { display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 999px; border: 1px solid var(--line); background: #fff; font-size: 12px; }
+    .tag.ok { color: var(--ok); border-color: #a6d8bd; background: #ecfdf3; }
+    .tag.bad { color: var(--bad); border-color: #f4b8b0; background: #fef3f2; }
+    .tag.warn { color: var(--warn); border-color: #f7c98b; background: #fffaeb; }
+    section { padding: 16px; overflow: auto; }
+    .grid { display: grid; grid-template-columns: repeat(4, minmax(120px, 1fr)); gap: 10px; }
+    .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
+    .stat .label { color: var(--muted); font-size: 12px; }
+    .stat .value { margin-top: 4px; font-size: 20px; font-weight: 700; }
+    .layout { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(340px, 0.8fr); gap: 14px; margin-top: 14px; }
+    .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+    .panel h2 { font-size: 14px; margin: 0; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+    .panel .body { padding: 12px; }
+    .viewer img, .viewer video { width: 100%; max-height: 62vh; object-fit: contain; background: #111; border-radius: 6px; }
+    .controls { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+    input[type=range] { flex: 1; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; }
+    pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.45; background: #f8fafc; border: 1px solid var(--line); border-radius: 6px; padding: 10px; max-height: 420px; overflow: auto; }
+    .tabs { display: flex; border-bottom: 1px solid var(--line); background: #fbfcfd; }
+    .tabs button { flex: 1; height: 34px; border: 0; border-right: 1px solid var(--line); background: transparent; cursor: pointer; }
+    .tabs button.active { background: #fff; color: var(--accent); font-weight: 650; }
+    .hidden { display: none; }
+    .notice { color: var(--muted); font-size: 13px; line-height: 1.5; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    @media (max-width: 980px) {
+      main { grid-template-columns: 1fr; }
+      aside { max-height: 38vh; border-right: 0; border-bottom: 1px solid var(--line); }
+      .layout { grid-template-columns: 1fr; }
+      .grid { grid-template-columns: repeat(2, minmax(120px, 1fr)); }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Franka 数据回放</h1>
+    <button onclick="loadEpisodes()">刷新</button>
+    <button class="primary" onclick="convertSelected()">转换当前</button>
+    <button onclick="makeVideo()">生成视频</button>
+    <span id="status" class="notice"></span>
+  </header>
+  <main>
+    <aside>
+      <div class="filters">
+        <input id="search" placeholder="搜索 episode / success" oninput="renderEpisodes()">
+      </div>
+      <div id="episodes"></div>
+    </aside>
+    <section>
+      <div id="empty" class="notice">选择左侧 episode 查看数据。</div>
+      <div id="detail" class="hidden">
+        <div class="row">
+          <h2 id="title" style="margin:0;font-size:18px;"></h2>
+          <span id="successTag" class="tag"></span>
+          <span id="convertedTag" class="tag"></span>
+        </div>
+        <div class="grid" id="stats"></div>
+        <div class="layout">
+          <div class="panel">
+            <h2>图像 / 视频</h2>
+            <div class="body viewer">
+              <div id="imageBox">
+                <img id="frame" alt="frame">
+                <div class="controls">
+                  <button onclick="togglePlay()" id="playBtn">播放</button>
+                  <input id="slider" type="range" min="0" value="0" oninput="showFrame(Number(this.value))">
+                  <span id="frameLabel" class="notice"></span>
+                </div>
+              </div>
+              <div id="videoBox" class="hidden">
+                <video id="video" controls loop></video>
+              </div>
+              <div class="controls">
+                <button onclick="showImages()">图片序列</button>
+                <button onclick="showVideo()">预览视频</button>
+              </div>
+              <p id="viewerNotice" class="notice"></p>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="tabs">
+              <button class="active" onclick="tab('topics')">Topic</button>
+              <button onclick="tab('step')">Step</button>
+              <button onclick="tab('meta')">Metadata</button>
+              <button onclick="tab('logs')">日志</button>
+            </div>
+            <div class="body">
+              <div id="tab-topics"></div>
+              <div id="tab-step" class="hidden"></div>
+              <div id="tab-meta" class="hidden"><pre id="metaPre"></pre></div>
+              <div id="tab-logs" class="hidden"><pre id="logPre"></pre></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+<script>
+let episodes = [];
+let current = null;
+let detail = null;
+let timer = null;
+
+function setStatus(text) { document.getElementById('status').textContent = text || ''; }
+async function api(path, opts) {
+  const res = await fetch(path, opts);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+function fmt(n, digits=1) {
+  if (n === null || n === undefined || Number.isNaN(Number(n))) return '-';
+  return Number(n).toFixed(digits);
+}
+function humanBytes(n) {
+  if (!n) return '0 B';
+  const units = ['B','KiB','MiB','GiB','TiB'];
+  let v = Number(n), i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v.toFixed(i ? 1 : 0)} ${units[i]}`;
+}
+async function loadEpisodes() {
+  setStatus('读取 episode...');
+  episodes = (await api('/api/episodes')).episodes;
+  renderEpisodes();
+  setStatus(`共 ${episodes.length} 条`);
+}
+function renderEpisodes() {
+  const q = document.getElementById('search').value.toLowerCase();
+  const box = document.getElementById('episodes');
+  box.innerHTML = '';
+  for (const ep of episodes) {
+    const text = `${ep.id} ${ep.success} ${ep.task || ''}`.toLowerCase();
+    if (q && !text.includes(q)) continue;
+    const div = document.createElement('div');
+    div.className = 'episode' + (current === ep.id ? ' active' : '');
+    div.onclick = () => loadDetail(ep.id);
+    div.innerHTML = `
+      <div class="id">${ep.id}</div>
+      <div class="meta">
+        <span class="tag ${ep.success === true ? 'ok' : ep.success === false ? 'bad' : 'warn'}">${ep.success === true ? '成功' : ep.success === false ? '失败' : '未知'}</span>
+        <span class="tag ${ep.valid ? 'ok' : 'bad'}">${ep.valid ? 'bag有效' : '无metadata'}</span>
+        <span class="tag ${ep.converted ? 'ok' : 'warn'}">${ep.converted ? '已转换' : '未转换'}</span>
+        <span>${fmt(ep.duration_s, 1)}s</span>
+        <span>${humanBytes(ep.size_bytes)}</span>
+      </div>`;
+    box.appendChild(div);
+  }
+}
+async function loadDetail(id) {
+  current = id;
+  renderEpisodes();
+  setStatus('读取详情...');
+  detail = await api('/api/episode?id=' + encodeURIComponent(id));
+  document.getElementById('empty').classList.add('hidden');
+  document.getElementById('detail').classList.remove('hidden');
+  renderDetail();
+  setStatus('');
+}
+function stat(label, value) {
+  return `<div class="stat"><div class="label">${label}</div><div class="value">${value}</div></div>`;
+}
+function renderDetail() {
+  const ep = detail.episode;
+  document.getElementById('title').textContent = ep.id;
+  const success = document.getElementById('successTag');
+  success.className = 'tag ' + (ep.success === true ? 'ok' : ep.success === false ? 'bad' : 'warn');
+  success.textContent = ep.success === true ? '成功' : ep.success === false ? '失败' : '未知';
+  const converted = document.getElementById('convertedTag');
+  converted.className = 'tag ' + (detail.converted ? 'ok' : 'warn');
+  converted.textContent = detail.converted ? '已转换' : '未转换';
+  const conv = detail.converted_summary || {};
+  document.getElementById('stats').innerHTML =
+    stat('Raw时长', `${fmt(ep.duration_s, 1)}s`) +
+    stat('Raw大小', humanBytes(ep.size_bytes)) +
+    stat('图像帧', ep.image_count || '-') +
+    stat('OpenVLA Steps', conv.steps || '-') +
+    stat('Action维度', conv.action_len || '-') +
+    stat('Proprio维度', conv.proprio_len || '-') +
+    stat('缺Action', conv.missing_action ?? '-') +
+    stat('缺Proprio', conv.missing_proprio ?? '-');
+  renderTopics();
+  renderStep(0);
+  document.getElementById('metaPre').textContent = JSON.stringify(detail.metadata, null, 2);
+  document.getElementById('logPre').textContent = detail.rosbag_log || '无日志';
+  setupViewer();
+}
+function renderTopics() {
+  const topics = detail.topics || {};
+  let html = '<table><thead><tr><th>Topic</th><th>Count</th><th>Hz</th><th>Type</th></tr></thead><tbody>';
+  for (const [name, t] of Object.entries(topics).sort()) {
+    const hz = detail.episode.duration_s ? (t.count / detail.episode.duration_s) : 0;
+    html += `<tr><td>${name}</td><td>${t.count}</td><td>${fmt(hz, 1)}</td><td>${t.type || ''}</td></tr>`;
+  }
+  html += '</tbody></table>';
+  document.getElementById('tab-topics').innerHTML = html;
+}
+function renderStep(i) {
+  if (!detail.frames || !detail.frames.length) {
+    document.getElementById('tab-step').innerHTML = '<p class="notice">未转换，暂无 step 数据。</p>';
+    return;
+  }
+  const row = detail.frames[Math.max(0, Math.min(i, detail.frames.length - 1))];
+  document.getElementById('tab-step').innerHTML = `<pre>${JSON.stringify(row, null, 2)}</pre>`;
+}
+function setupViewer() {
+  const slider = document.getElementById('slider');
+  if (!detail.frames || !detail.frames.length) {
+    document.getElementById('viewerNotice').textContent = '该 episode 还没有转换。点击“转换当前”后可查看图片序列。';
+    document.getElementById('frame').removeAttribute('src');
+    slider.max = 0;
+    document.getElementById('frameLabel').textContent = '0 / 0';
+    return;
+  }
+  document.getElementById('viewerNotice').textContent = '';
+  slider.max = detail.frames.length - 1;
+  showFrame(0);
+}
+function showFrame(i) {
+  if (!detail || !detail.frames || !detail.frames.length) return;
+  i = Math.max(0, Math.min(i, detail.frames.length - 1));
+  const row = detail.frames[i];
+  document.getElementById('slider').value = i;
+  document.getElementById('frame').src = '/media?path=' + encodeURIComponent(row.image_abs);
+  document.getElementById('frameLabel').textContent = `${i + 1} / ${detail.frames.length}`;
+  renderStep(i);
+}
+function togglePlay() {
+  if (!detail || !detail.frames || !detail.frames.length) return;
+  const btn = document.getElementById('playBtn');
+  if (timer) {
+    clearInterval(timer); timer = null; btn.textContent = '播放'; return;
+  }
+  btn.textContent = '暂停';
+  timer = setInterval(() => {
+    const slider = document.getElementById('slider');
+    let next = Number(slider.value) + 1;
+    if (next >= detail.frames.length) next = 0;
+    showFrame(next);
+  }, 1000 / 15);
+}
+function showImages() {
+  document.getElementById('imageBox').classList.remove('hidden');
+  document.getElementById('videoBox').classList.add('hidden');
+}
+function showVideo() {
+  if (!detail || !detail.video_abs) {
+    setStatus('还没有预览视频，先点击“生成视频”。');
+    return;
+  }
+  document.getElementById('video').src = '/media?path=' + encodeURIComponent(detail.video_abs);
+  document.getElementById('imageBox').classList.add('hidden');
+  document.getElementById('videoBox').classList.remove('hidden');
+}
+function tab(name) {
+  for (const b of document.querySelectorAll('.tabs button')) b.classList.remove('active');
+  for (const id of ['topics','step','meta','logs']) document.getElementById('tab-' + id).classList.add('hidden');
+  const buttons = Array.from(document.querySelectorAll('.tabs button'));
+  const idx = ['topics','step','meta','logs'].indexOf(name);
+  if (buttons[idx]) buttons[idx].classList.add('active');
+  document.getElementById('tab-' + name).classList.remove('hidden');
+}
+async function convertSelected() {
+  if (!current) return;
+  setStatus('转换中，可能需要几十秒...');
+  await api('/api/convert', {method:'POST', body: JSON.stringify({id: current})});
+  await loadEpisodes();
+  await loadDetail(current);
+  setStatus('转换完成');
+}
+async function makeVideo() {
+  if (!current) return;
+  setStatus('生成视频中...');
+  await api('/api/make_video', {method:'POST', body: JSON.stringify({id: current})});
+  await loadDetail(current);
+  showVideo();
+  setStatus('视频已生成');
+}
+loadEpisodes();
+</script>
+</body>
+</html>
+"""
+
+
+class BrowserState:
+    def __init__(self, root: Path, host: str, port: int):
+        self.root = root.resolve()
+        self.rosbags = self.root / "datasets" / "rosbags"
+        self.openvla = self.root / "datasets" / "openvla_intermediate"
+        self.host = host
+        self.port = port
+
+
+def read_json(path: Path, default: Any = None) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return default
+
+
+def read_yaml(path: Path) -> Any:
+    try:
+        return yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return None
+
+
+def human_episode_summary(state: BrowserState, bag_dir: Path) -> dict[str, Any]:
+    episode_id = bag_dir.name
+    metadata = read_json(bag_dir / "metadata.json", {}) or {}
+    info = read_yaml(bag_dir / "metadata.yaml")
+    bag_info = (info or {}).get("rosbag2_bagfile_information", {})
+    duration_s = float(bag_info.get("duration", {}).get("nanoseconds", 0)) / 1e9
+    topics = topic_summary(bag_dir)
+    size_bytes = sum(path.stat().st_size for path in bag_dir.rglob("*") if path.is_file())
+    converted = (state.openvla / episode_id / "data.jsonl").exists()
+    success = metadata.get("success")
+    if success is None:
+        success = ((metadata.get("summary") or {}).get("manifest") or {}).get("success")
+    return {
+        "id": episode_id,
+        "task": metadata.get("instruction") or metadata.get("task_name") or "",
+        "success": success,
+        "valid": (bag_dir / "metadata.yaml").exists(),
+        "converted": converted,
+        "duration_s": duration_s,
+        "size_bytes": size_bytes,
+        "image_count": int((topics.get("/camera/image_raw") or {}).get("count", 0)),
+    }
+
+
+def topic_summary(bag_dir: Path) -> dict[str, dict[str, Any]]:
+    info = read_yaml(bag_dir / "metadata.yaml")
+    bag_info = (info or {}).get("rosbag2_bagfile_information", {})
+    topics = {}
+    for item in bag_info.get("topics_with_message_count", []):
+        meta = item.get("topic_metadata", {})
+        name = meta.get("name")
+        if name:
+            topics[name] = {
+                "type": meta.get("type", ""),
+                "count": int(item.get("message_count", 0)),
+            }
+    return topics
+
+
+def episode_dirs(state: BrowserState) -> list[Path]:
+    if not state.rosbags.exists():
+        return []
+    return sorted(
+        [path for path in state.rosbags.iterdir() if path.is_dir() and path.name.startswith("20")],
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+
+
+def converted_rows(openvla_dir: Path, limit: int = 5000) -> list[dict[str, Any]]:
+    data_path = openvla_dir / "data.jsonl"
+    if not data_path.exists():
+        return []
+    rows = []
+    try:
+        with data_path.open("r", encoding="utf-8") as stream:
+            for index, line in enumerate(stream):
+                if index >= limit:
+                    break
+                if line.strip():
+                    rows.append(json.loads(line))
+    except (OSError, json.JSONDecodeError):
+        return []
+    return rows
+
+
+def converted_summary(openvla_dir: Path) -> dict[str, Any] | None:
+    rows = converted_rows(openvla_dir, limit=1_000_000)
+    meta = read_json(openvla_dir / "metadata.json", {}) or {}
+    if not rows and not meta:
+        return None
+    first = rows[0] if rows else {}
+    skipped = meta.get("skipped") or {}
+    return {
+        "steps": len(rows),
+        "action_len": len(first.get("action", [])),
+        "proprio_len": len(first.get("proprio", [])),
+        "missing_action": skipped.get("missing_action", 0),
+        "missing_proprio": skipped.get("missing_proprio", 0),
+    }
+
+
+def frame_rows(openvla_dir: Path) -> list[dict[str, Any]]:
+    rows = converted_rows(openvla_dir, limit=20000)
+    frames = []
+    for row in rows:
+        image_path = openvla_dir / str(row.get("image_path", ""))
+        item = dict(row)
+        item["image_abs"] = str(image_path.resolve())
+        frames.append(item)
+    return frames
+
+
+def safe_path(state: BrowserState, raw: str) -> Path:
+    path = Path(raw).expanduser().resolve()
+    allowed = [state.root.resolve(), Path("/tmp").resolve()]
+    if not any(path == base or base in path.parents for base in allowed):
+        raise ValueError("path outside allowed roots")
+    if not path.exists() or not path.is_file():
+        raise FileNotFoundError(str(path))
+    return path
+
+
+def run_command(command: str, cwd: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["bash", "-lc", command],
+        cwd=str(cwd),
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=600,
+        check=False,
+    )
+
+
+def convert_episode(state: BrowserState, episode_id: str) -> dict[str, Any]:
+    bag_dir = state.rosbags / episode_id
+    if not (bag_dir / "metadata.yaml").exists():
+        raise ValueError("episode has no metadata.yaml")
+    state.openvla.mkdir(parents=True, exist_ok=True)
+    command = (
+        "source /opt/ros/humble/setup.bash && "
+        "source ros2_ws/install/setup.bash && "
+        "ros2 run franka_data_collection convert_rosbag_to_openvla "
+        f"--input {shell_quote(str(bag_dir))} "
+        f"--output-dir {shell_quote(str(state.openvla))}"
+    )
+    result = run_command(command, state.root)
+    if result.returncode != 0:
+        raise RuntimeError(result.stdout)
+    return {"output": result.stdout}
+
+
+def make_video(state: BrowserState, episode_id: str) -> dict[str, Any]:
+    openvla_dir = state.openvla / episode_id
+    if not (openvla_dir / "data.jsonl").exists():
+        convert_episode(state, episode_id)
+    video = openvla_dir / "replay.mp4"
+    command = (
+        "ffmpeg -y -framerate 15 "
+        f"-i {shell_quote(str(openvla_dir / 'images' / '%06d.jpg'))} "
+        "-c:v libx264 -pix_fmt yuv420p "
+        f"{shell_quote(str(video))}"
+    )
+    result = run_command(command, state.root)
+    if result.returncode != 0:
+        raise RuntimeError(result.stdout)
+    return {"video": str(video), "output": result.stdout}
+
+
+def shell_quote(value: str) -> str:
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
+
+class Handler(BaseHTTPRequestHandler):
+    state: BrowserState
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        sys.stderr.write("%s - %s\n" % (self.log_date_time_string(), fmt % args))
+
+    def send_json(self, payload: Any, status: int = 200) -> None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_error_json(self, exc: Exception, status: int = 400) -> None:
+        self.send_json({"error": str(exc)}, status=status)
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        try:
+            if parsed.path == "/":
+                data = HTML.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            elif parsed.path == "/api/episodes":
+                self.handle_episodes()
+            elif parsed.path == "/api/episode":
+                query = urllib.parse.parse_qs(parsed.query)
+                self.handle_episode(query.get("id", [""])[0])
+            elif parsed.path == "/media":
+                query = urllib.parse.parse_qs(parsed.query)
+                self.handle_media(query.get("path", [""])[0])
+            else:
+                self.send_error(HTTPStatus.NOT_FOUND)
+        except Exception as exc:
+            self.send_error_json(exc)
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length).decode("utf-8") if length else "{}"
+        try:
+            payload = json.loads(body or "{}")
+            if parsed.path == "/api/convert":
+                self.send_json(convert_episode(self.state, str(payload.get("id", ""))))
+            elif parsed.path == "/api/make_video":
+                self.send_json(make_video(self.state, str(payload.get("id", ""))))
+            else:
+                self.send_error(HTTPStatus.NOT_FOUND)
+        except Exception as exc:
+            self.send_error_json(exc, status=500)
+
+    def handle_episodes(self) -> None:
+        episodes = [human_episode_summary(self.state, path) for path in episode_dirs(self.state)]
+        self.send_json({"episodes": episodes})
+
+    def handle_episode(self, episode_id: str) -> None:
+        bag_dir = self.state.rosbags / episode_id
+        if not bag_dir.exists():
+            raise FileNotFoundError(episode_id)
+        summary = human_episode_summary(self.state, bag_dir)
+        topics = topic_summary(bag_dir)
+        metadata = read_json(bag_dir / "metadata.json", {}) or {}
+        openvla_dir = self.state.openvla / episode_id
+        frames = frame_rows(openvla_dir)
+        video = openvla_dir / "replay.mp4"
+        log_path = self.state.rosbags / f"{episode_id}.rosbag.log"
+        log_text = ""
+        if log_path.exists():
+            try:
+                log_text = log_path.read_text(encoding="utf-8", errors="replace")[-12000:]
+            except OSError:
+                log_text = ""
+        self.send_json(
+            {
+                "episode": summary,
+                "topics": topics,
+                "metadata": metadata,
+                "converted": bool(frames),
+                "converted_summary": converted_summary(openvla_dir),
+                "frames": frames,
+                "video_abs": str(video.resolve()) if video.exists() else "",
+                "rosbag_log": log_text,
+            }
+        )
+
+    def handle_media(self, raw_path: str) -> None:
+        path = safe_path(self.state, raw_path)
+        suffix = path.suffix.lower()
+        content_type = {
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".png": "image/png",
+            ".mp4": "video/mp4",
+        }.get(suffix, "application/octet-stream")
+        data = path.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--root", type=Path, default=Path.cwd())
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=7860)
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    state = BrowserState(args.root, args.host, args.port)
+    Handler.state = state
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    print(f"Franka data browser: http://{args.host}:{args.port}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.shutdown()
+
+
+if __name__ == "__main__":
+    main()
