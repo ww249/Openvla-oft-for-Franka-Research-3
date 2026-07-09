@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import io
 import json
 import math
 from bisect import bisect_left
@@ -8,12 +9,16 @@ from typing import Any
 
 import cv2
 import numpy as np
+from PIL import Image as PILImage
 import rosbag2_py
 import yaml
 from rclpy.serialization import deserialize_message
 from rosidl_runtime_py.utilities import get_message
 from sensor_msgs.msg import Image
 from std_msgs.msg import String
+
+PIL_LANCZOS = getattr(getattr(PILImage, "Resampling", PILImage), "LANCZOS")
+PIL_BILINEAR = getattr(getattr(PILImage, "Resampling", PILImage), "BILINEAR")
 
 
 def stamp_to_seconds(stamp: Any) -> float:
@@ -147,6 +152,44 @@ def image_to_bgr(msg: Image) -> np.ndarray:
     return image
 
 
+def resize_square(image: np.ndarray, size: int) -> np.ndarray:
+    if size <= 0:
+        return image
+    return cv2.resize(image, (size, size), interpolation=cv2.INTER_AREA)
+
+
+def openvla_oft_preprocess_bgr(image: np.ndarray, size: int, center_crop: bool) -> np.ndarray:
+    if size <= 0:
+        return image
+    rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+    # Mirror OpenVLA-OFT inference preprocessing: JPEG round-trip, Lanczos resize,
+    # then optional 0.9 center crop resized back to the policy input size.
+    encoded = io.BytesIO()
+    PILImage.fromarray(rgb).save(encoded, format="JPEG", quality=95)
+    encoded.seek(0)
+    pil_image = PILImage.open(encoded).convert("RGB")
+    pil_image = pil_image.resize((size, size), resample=PIL_LANCZOS)
+
+    if center_crop:
+        crop_scale = 0.9
+        crop_side = math.sqrt(crop_scale) * size
+        left = (size - crop_side) / 2.0
+        top = (size - crop_side) / 2.0
+        pil_image = pil_image.crop((left, top, left + crop_side, top + crop_side))
+        pil_image = pil_image.resize((size, size), resample=PIL_BILINEAR)
+
+    return cv2.cvtColor(np.asarray(pil_image, dtype=np.uint8), cv2.COLOR_RGB2BGR)
+
+
+def preprocess_image_for_training(image: np.ndarray, args: argparse.Namespace) -> np.ndarray:
+    if args.resize_strategy == "openvla-oft":
+        return openvla_oft_preprocess_bgr(image, args.image_size, args.center_crop)
+    if args.resize_strategy == "direct":
+        return resize_square(image, args.image_size)
+    raise ValueError(f"unsupported resize strategy: {args.resize_strategy}")
+
+
 def action_from_payload(payload: dict, step_dt: float) -> list[float]:
     action = payload.get("action") or payload.get("action_command") or []
     if len(action) == 6:
@@ -274,6 +317,7 @@ def convert_episode(args: argparse.Namespace, bag_dir: Path, manifest_row: dict 
         except ValueError:
             skipped["bad_image"] += 1
             continue
+        bgr = preprocess_image_for_training(bgr, args)
 
         step_id = len(rows)
         image_name = f"{step_id:06d}.jpg"
@@ -335,6 +379,12 @@ def convert_episode(args: argparse.Namespace, bag_dir: Path, manifest_row: dict 
         "success": success,
         "num_steps": len(rows),
         "raw_image_count": len(raw_images),
+        "raw_image_size": [int(raw_images[0][1].height), int(raw_images[0][1].width)] if raw_images else [],
+        "image_size": [args.image_size, args.image_size],
+        "image_resize": args.resize_strategy,
+        "image_resize_reference": "OpenVLA-OFT resize_image_for_policy + center_crop_image",
+        "image_resize_center_crop": bool(args.center_crop),
+        "image_resize_crop_scale": 0.9 if args.center_crop else 1.0,
         "target_hz": args.target_hz,
         "target_dt_s": 1.0 / args.target_hz,
         "image_topic": args.image_topic,
@@ -395,7 +445,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-sync-dt", type=float, default=0.15)
     parser.add_argument("--target-hz", type=float, default=10.0)
     parser.add_argument("--action-chunk-size", type=int, default=16)
+    parser.add_argument("--image-size", type=int, default=224)
+    parser.add_argument("--resize-strategy", choices=["openvla-oft", "direct"], default="openvla-oft")
+    parser.add_argument("--no-center-crop", action="store_false", dest="center_crop")
     parser.add_argument("--jpeg-quality", type=int, default=95)
+    parser.set_defaults(center_crop=True)
     return parser.parse_args()
 
 

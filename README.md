@@ -1,0 +1,118 @@
+# Franka Research 3 Data Collection
+
+这是 Franka Research 3 真实机械臂数据采集仓库，用于采集单第三视角相机的 OpenVLA-OFT 微调数据。
+
+远程仓库：
+
+```text
+git@github.com:ww249/Openvla-oft-for-Franka-Research-3.git
+```
+
+当前任务：
+
+```text
+pick up the banana and place it into the plate
+```
+
+当前数据规格：
+
+```text
+raw camera: 1280x720 rgb8, 30 Hz
+state / joint / proprio: 100 Hz
+action: 10 Hz
+OpenVLA-OFT output: 10 Hz
+image: 224x224 RGB, OpenVLA-OFT 风格 resize/crop
+proprio: 15 维
+action: 7 维
+action_chunk: 16 x 7
+action frame: Franka base / fr3_link0
+```
+
+## 文档入口
+
+新电脑从零部署、交接维护：
+
+```text
+FRANKA_DATA_COLLECTION_DEPLOYMENT.md
+```
+
+日常采集操作：
+
+```text
+FRANKA_DATA_COLLECTION_RUNBOOK.md
+```
+
+OpenVLA-OFT 数据方案参考：
+
+```text
+OpenVLA-OFT_Franka3_Data_Collection.md
+```
+
+## 仓库结构
+
+```text
+safe_controls/
+  C++ / libfranka 真实机械臂控制程序。
+  包括键盘控制、夹爪控制、reset、状态 JSONL 写入。
+
+ros2_ws/src/franka_data_collection/
+  ROS2 Humble Python 包。
+  包括相机发布、状态桥接、episode rosbag 录制、OpenVLA 转换、RLDS builder 导出。
+
+scripts/
+  一键启动采集和 Web UI 数据浏览工具。
+
+datasets/
+  本地采集数据目录，不提交到 git。
+```
+
+## 快速启动采集
+
+已经完成部署后：
+
+```bash
+cd ~/Codes/Franka
+bash scripts/start_franka_collection.sh
+```
+
+它会打开 4 个终端：
+
+```text
+camera    /camera/image_raw + /camera/camera_info
+bridge    /joint_states、/teleop/action_json、/franka/*_json
+recorder  按 z/x/c/v 录制 episode
+control   sudo 键盘控制真实机械臂
+```
+
+## Web UI
+
+```bash
+cd ~/Codes/Franka
+python3 scripts/franka_data_browser.py
+```
+
+打开：
+
+```text
+http://127.0.0.1:7860
+```
+
+UI 支持查看 episode、校验数据、转换 OpenVLA 中间格式、查看 224x224 resize 结果、生成回放视频、删除 episode、导出 RLDS/TFDS builder。
+
+## 不提交到 git 的内容
+
+这些是本地生成内容或大文件数据，不应放入仓库：
+
+```text
+datasets/
+franka/
+build/
+install/
+log/
+safe_controls/build/
+ros2_ws/build/
+ros2_ws/install/
+ros2_ws/log/
+```
+
+`.gitignore` 已经排除这些目录。

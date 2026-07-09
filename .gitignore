@@ -3,6 +3,10 @@ franka/
 
 # Local build outputs.
 safe_controls/build/
+build/
+install/
+log/
+NEXT_COMMANDS.md
 
 # Python/cache/editor noise.
 __pycache__/

@@ -114,7 +114,7 @@ HTML = r"""<!doctype html>
         <div class="grid" id="stats"></div>
         <div class="layout">
           <div class="panel">
-            <h2>图像 / 视频</h2>
+            <h2>RLDS Resize 图像 / 视频</h2>
             <div class="body viewer">
               <div id="imageBox">
                 <img id="frame" alt="frame">
@@ -234,6 +234,8 @@ function renderDetail() {
     stat('Raw大小', humanBytes(ep.size_bytes)) +
     stat('图像帧', ep.image_count || '-') +
     stat('OpenVLA Steps', conv.steps || '-') +
+    stat('RLDS图像', conv.image_size || '-') +
+    stat('Resize策略', conv.image_resize || '-') +
     stat('Action维度', conv.action_len || '-') +
     stat('Proprio维度', conv.proprio_len || '-') +
     stat('Chunk长度', conv.action_chunk_len || '-') +
@@ -273,7 +275,9 @@ function setupViewer() {
     document.getElementById('frameLabel').textContent = '0 / 0';
     return;
   }
-  document.getElementById('viewerNotice').textContent = '';
+  const conv = detail.converted_summary || {};
+  const resizeText = conv.image_size ? `RLDS resize结果：${conv.image_size}，${conv.image_resize || 'unknown'}` : '';
+  document.getElementById('viewerNotice').textContent = resizeText;
   slider.max = detail.frames.length - 1;
   showFrame(0);
 }
@@ -482,6 +486,8 @@ def converted_summary(openvla_dir: Path) -> dict[str, Any] | None:
     skipped = meta.get("skipped") or {}
     return {
         "steps": len(rows),
+        "image_size": "x".join(str(value) for value in meta.get("image_size", [])),
+        "image_resize": meta.get("image_resize", ""),
         "action_len": len(first.get("action", [])),
         "proprio_len": len(first.get("proprio", [])),
         "action_chunk_len": len(first.get("action_chunk", [])),
@@ -536,8 +542,16 @@ def validation_summary(state: BrowserState, episode_id: str) -> dict[str, Any]:
         missing_proprio = int(converted.get("missing_proprio") or 0)
         metadata = read_json(openvla_dir / "metadata.json", {}) or {}
         target_hz = float(metadata.get("target_hz") or 0.0)
+        image_size = metadata.get("image_size") or []
+        image_resize = metadata.get("image_resize") or ""
         missing_ratio = missing_action / max(image_count, 1)
         add("ok" if steps > 0 else "bad", "Step数量", f"{steps} steps")
+        add("ok" if image_size == [224, 224] else "bad", "RLDS图像尺寸", f"{image_size or '-'}，期望 [224, 224]")
+        add(
+            "ok" if image_resize == "openvla-oft" else "warn",
+            "Resize策略",
+            f"{image_resize or '-'}，期望 openvla-oft",
+        )
         add("ok" if action_len == 7 else "bad", "Action维度", f"{action_len}，期望 7")
         add("ok" if proprio_len == 15 else "bad", "Proprio维度", f"{proprio_len}，期望 15")
         add("ok" if chunk_len == 16 else "bad", "Action chunk", f"{chunk_len}，期望 16")
@@ -641,6 +655,28 @@ def export_rlds(state: BrowserState) -> dict[str, Any]:
     return manifest
 
 
+def remove_episode_from_manifest(manifest: Path, episode_id: str) -> bool:
+    if not manifest.exists():
+        return False
+    kept = []
+    changed = False
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            kept.append(line)
+            continue
+        if row.get("episode_id") == episode_id:
+            changed = True
+            continue
+        kept.append(json.dumps(row, ensure_ascii=False))
+    if changed:
+        manifest.write_text(("\n".join(kept) + "\n") if kept else "", encoding="utf-8")
+    return changed
+
+
 def delete_episode(state: BrowserState, episode_id: str) -> dict[str, Any]:
     if "/" in episode_id or episode_id in {"", ".", ".."}:
         raise ValueError("invalid episode id")
@@ -660,21 +696,9 @@ def delete_episode(state: BrowserState, episode_id: str) -> dict[str, Any]:
         log_path.unlink()
         removed.append(str(log_path))
 
-    manifest = state.rosbags / "episodes.jsonl"
-    if manifest.exists():
-        kept = []
-        for line in manifest.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
-                kept.append(line)
-                continue
-            if row.get("episode_id") != episode_id:
-                kept.append(json.dumps(row, ensure_ascii=False))
-        manifest.write_text(("\n".join(kept) + "\n") if kept else "", encoding="utf-8")
-        removed.append(str(manifest) + " entry")
+    for manifest in [state.rosbags / "episodes.jsonl", state.openvla / "episodes.jsonl"]:
+        if remove_episode_from_manifest(manifest, episode_id):
+            removed.append(str(manifest) + " entry")
     return {"removed": removed}
 
 

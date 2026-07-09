@@ -44,7 +44,7 @@ echo "Franka data collection launcher"
 echo
 echo "It will open 4 terminal windows:"
 echo "  1. camera    -> /camera/image_raw + /camera/camera_info at ${CAMERA_WIDTH}x${CAMERA_HEIGHT} ${CAMERA_FPS} Hz"
-echo "  2. bridge    -> 7D action, 8D proprio, state, gripper ROS2 topics"
+echo "  2. bridge    -> 7D action, 15D proprio, state, gripper ROS2 topics"
 echo "  3. recorder  -> press z/x/c/v here to record episodes"
 echo "  4. control   -> use keyboard to move the robot"
 echo

@@ -2,7 +2,11 @@
 
 这套流程使用 `safe_controls` 直接控制真实机械臂，ROS2 只负责发布相机、桥接状态/动作、录制 rosbag。
 
+如果是在一台新电脑上从零部署，先看仓库级部署文档：
 
+```text
+FRANKA_DATA_COLLECTION_DEPLOYMENT.md
+```
 
 
 ## 开始前检查
@@ -33,7 +37,7 @@ python3 robot_runtime/camera_probe.py --devices 4 --width 1280 --height 720 --wa
 当前采集目标是后续用于 OpenVLA-OFT 微调：
 
 ```text
-单第三视角 RGB 图像 + 语言指令 + proprio -> action chunk
+单第三视角 RGB 图像 224x224 + 语言指令 + proprio -> action chunk
 ```
 
 第一版数据格式固定为：
@@ -95,7 +99,8 @@ RLDS/TFDS builder 输出: datasets/rlds/franka_banana_rlds
 ```text
 相机 topic: /camera/image_raw
 相机信息 topic: /camera/camera_info
-相机分辨率: 1280 x 720
+相机 raw 分辨率: 1280 x 720
+训练/导出图像分辨率: 224 x 224
 相机编码: rgb8
 相机 ROS 发布频率: 30 Hz
 相机底层 fourcc: 不强制；节点会打印 driver_fps 和 ros_publish_fps
@@ -127,6 +132,8 @@ rosbag storage: sqlite3
 转换输入: datasets/rosbags
 转换输出: datasets/openvla_intermediate
 转换目标频率: 10 Hz
+转换输出图像: 224 x 224 RGB JPEG
+图像预处理: OpenVLA-OFT 风格，JPEG round-trip -> Lanczos resize -> 0.9 center crop -> 224x224
 action 维度: 7
 proprio 维度: 15
 action_chunk 长度: 16
@@ -152,7 +159,7 @@ gripper_action: 1=open, -1=close/grasp, 0=no-op
 ```text
 dataset_name: franka_banana_rlds
 builder 目录: datasets/rlds/franka_banana_rlds
-observation.image: RGB 图像
+observation.image: 224 x 224 RGB 图像，来自 OpenVLA-OFT 风格 resize/crop
 observation.state/proprio: 15 维
 action: 16 x 7 action chunk
 action_single: 当前 7 维 action
@@ -196,8 +203,12 @@ reset 最短时长: 3.0 s
 reset 最长时长: 30.0 s
 ```
 
+如果想直接查看外置相机原始画面，可以运行：
+
+```bash
 guvcview -d /dev/video4
-事实查看相机画面
+```
+
 ## 终端 1：启动相机
 
 ```bash
@@ -555,7 +566,7 @@ datasets/openvla_intermediate/
 `data.jsonl` 每一行是一个训练 step：
 
 ```text
-image_t + proprio_t + instruction -> action_t
+image_t(224x224) + proprio_t + instruction -> action_t
 ```
 
 转换器会把控制程序记录的笛卡尔速度命令积分成每个图像 step 的 delta pose：
@@ -764,7 +775,7 @@ UI 支持：
 校验 topic、频率、action/proprio 维度、action_chunk 长度和缺失帧比例
 查看每个 step 的 image / action / proprio / gripper_state
 拖动滑条逐帧看图像
-点击播放按 10Hz 浏览转换后的图像序列
+点击播放按 10Hz 浏览转换后的 224x224 RLDS resize 图像序列
 一键生成 replay.mp4
 在页面内播放 replay.mp4
 删除当前 episode 的 raw bag、rosbag 日志、转换结果和 manifest 记录
@@ -778,7 +789,7 @@ UI 只读取 datasets/rosbags 和 datasets/openvla_intermediate
 点击“转换当前”会调用 convert_rosbag_to_openvla
 点击“生成视频”会调用 ffmpeg
 点击“导出RLDS”会调用 export_openvla_rlds 生成 datasets/rlds/franka_banana_rlds
-点击“删除当前”需要二次确认并输入 DELETE
+点击“删除当前”后确认浏览器弹窗即可删除
 如果端口 7860 被占用，可以换端口：
 ```
 
@@ -793,6 +804,8 @@ python3 scripts/franka_data_browser.py --port 7861
 ```text
 [ ] rosbag 每条 episode 都包含 8 个必录 topic
 [ ] /camera/image_raw 原始采集平均帧率接近 30 Hz
+[ ] 转换后的训练图像为 224 x 224
+[ ] metadata.json 中 image_resize 为 openvla-oft
 [ ] /joint_states、/franka/proprio_json 原始采样频率接近 100 Hz
 [ ] /teleop/action_json 原始采样频率接近 10 Hz
 [ ] 图像里夹爪、物体、目标区域全程不出画

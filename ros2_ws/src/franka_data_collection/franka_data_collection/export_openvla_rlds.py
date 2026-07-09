@@ -28,7 +28,7 @@ class {class_name}(tfds.core.GeneratorBasedBuilder):
             features=tfds.features.FeaturesDict({{
                 "steps": tfds.features.Dataset({{
                     "observation": tfds.features.FeaturesDict({{
-                        "image": tfds.features.Image(shape=(None, None, 3), dtype=np.uint8),
+                        "image": tfds.features.Image(shape=(224, 224, 3), dtype=np.uint8),
                         "state": tfds.features.Tensor(shape=(15,), dtype=np.float32),
                         "proprio": tfds.features.Tensor(shape=(15,), dtype=np.float32),
                         "natural_language_instruction": tfds.features.Text(),
@@ -118,14 +118,16 @@ def validate_intermediate(root: Path) -> list[dict]:
         if not rows:
             continue
         first = rows[0]
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
         episodes.append(
             {
                 "episode_id": episode_dir.name,
                 "steps": len(rows),
-                "success": bool(json.loads(metadata_path.read_text(encoding="utf-8")).get("success", False)),
+                "success": bool(metadata.get("success", False)),
                 "action_len": len(first.get("action", [])),
                 "proprio_len": len(first.get("proprio", [])),
                 "action_chunk_len": len(first.get("action_chunk", [])),
+                "image_size": metadata.get("image_size") or [],
             }
         )
     return episodes
@@ -144,10 +146,15 @@ def write_builder(args: argparse.Namespace) -> dict:
     bad = [
         item
         for item in episodes
-        if item["action_len"] != 7 or item["proprio_len"] != 15 or item["action_chunk_len"] != args.action_chunk_size
+        if item["action_len"] != 7
+        or item["proprio_len"] != 15
+        or item["action_chunk_len"] != args.action_chunk_size
+        or item["image_size"] != [224, 224]
     ]
     if bad:
-        raise SystemExit(f"some episodes do not match action=7/proprio=15/chunk={args.action_chunk_size}: {bad[:3]}")
+        raise SystemExit(
+            f"some episodes do not match image=224x224/action=7/proprio=15/chunk={args.action_chunk_size}: {bad[:3]}"
+        )
 
     builder_name = f"{dataset_name}_dataset_builder.py"
     class_name = snake_to_camel(dataset_name)
@@ -168,6 +175,7 @@ def write_builder(args: argparse.Namespace) -> dict:
         "num_steps": sum(item["steps"] for item in episodes),
         "action_shape": [args.action_chunk_size, 7],
         "proprio_shape": [15],
+        "image_shape": [224, 224, 3],
         "instruction": args.instruction,
         "build_command": f"cd {output_root} && tfds build {dataset_name}",
     }
@@ -191,7 +199,7 @@ def write_builder(args: argparse.Namespace) -> dict:
 
             Dataset shape:
 
-            - `observation.image`: RGB image
+            - `observation.image`: 224 x 224 RGB image
             - `observation.state` / `observation.proprio`: 15 floats
             - `action`: `{args.action_chunk_size} x 7` action chunk
             - `action_single`: current 7D action
