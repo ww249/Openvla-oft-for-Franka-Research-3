@@ -3,11 +3,11 @@ set -euo pipefail
 
 ROOT_DIR="${ROOT_DIR:-$HOME/Codes/Franka}"
 ROBOT_HOST="${ROBOT_HOST:-192.168.0.110}"
-TASK="${TASK:-pick up the block}"
+TASK="${TASK:-pick up the banana and place it into the plate}"
 CAMERA_INDEX="${CAMERA_INDEX:-4}"
 CAMERA_WIDTH="${CAMERA_WIDTH:-1280}"
 CAMERA_HEIGHT="${CAMERA_HEIGHT:-720}"
-CAMERA_FPS="${CAMERA_FPS:-15}"
+CAMERA_FPS="${CAMERA_FPS:-30}"
 LINEAR_SPEED="${LINEAR_SPEED:-0.045}"
 WATCHDOG_MS="${WATCHDOG_MS:-120}"
 PAYLOAD_MASS="${PAYLOAD_MASS:-0.0}"
@@ -95,9 +95,9 @@ COMMON="cd '$ROOT_DIR'; source /opt/ros/humble/setup.bash; source ros2_ws/instal
 
 CAMERA_CMD="$COMMON; ros2 run franka_data_collection opencv_camera_publisher --camera '$CAMERA_INDEX' --width '$CAMERA_WIDTH' --height '$CAMERA_HEIGHT' --fps '$CAMERA_FPS' --encoding rgb8"
 
-BRIDGE_CMD="$COMMON; mkdir -p datasets/live; ros2 run franka_data_collection state_jsonl_bridge --state-jsonl '$STATE_JSONL'"
+BRIDGE_CMD="$COMMON; mkdir -p datasets/live; ros2 run franka_data_collection state_jsonl_bridge --state-jsonl '$STATE_JSONL' --publish-rate-hz 100 --action-rate-hz 10"
 
-RECORDER_CMD="$COMMON; ros2 run franka_data_collection episode_bag_recorder --task '$TASK' --output-dir '$OUTPUT_DIR' --topics /camera/image_raw /camera/camera_info /joint_states /teleop/action_json /franka/ee_pose_json /franka/proprio_json /franka/robot_state_json /franka/gripper_state_json"
+RECORDER_CMD="$COMMON; ros2 run franka_data_collection episode_bag_recorder --task '$TASK' --output-dir '$OUTPUT_DIR' --camera-fps '$CAMERA_FPS' --control-rate-hz 100 --action-rate-hz 10 --topics /camera/image_raw /camera/camera_info /joint_states /teleop/action_json /franka/ee_pose_json /franka/robot_state_json /franka/gripper_state_json /franka/proprio_json"
 
 CONTROL_CMD="cd '$ROOT_DIR'; mkdir -p datasets/live; sudo safe_controls/build/keyboard_cartesian_velocity '$ROBOT_HOST' '$LINEAR_SPEED' '$WATCHDOG_MS' '$PAYLOAD_MASS' '$INPUT_DEVICE' '$STATE_JSONL'"
 

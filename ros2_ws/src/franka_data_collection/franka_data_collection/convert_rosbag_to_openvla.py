@@ -167,10 +167,11 @@ def cartesian_velocity_from_payload(payload: dict) -> list[float]:
 
 def proprio_from_payload(payload: dict) -> list[float]:
     proprio = payload.get("proprio") or []
-    return [float(value) for value in proprio[:8]]
+    return [float(value) for value in proprio[:15]]
 
 
 def proprio_from_robot_and_gripper(robot_payload: dict, gripper_payload: dict) -> list[float]:
+    q = [float(value) for value in robot_payload.get("q", [])]
     pose = robot_payload.get("ee_pose") or {}
     position = pose.get("position") or []
     quaternion = pose.get("quaternion_xyzw") or []
@@ -179,14 +180,29 @@ def proprio_from_robot_and_gripper(robot_payload: dict, gripper_payload: dict) -
         pose = pose_from_transform(transform)
         position = pose.get("position") or []
         quaternion = pose.get("quaternion_xyzw") or []
-    if len(position) != 3 or len(quaternion) != 4:
+    if len(q) != 7 or len(position) != 3 or len(quaternion) != 4:
         return []
     width = float(gripper_payload.get("width", 0.0))
-    return [float(value) for value in position + quaternion + [width]]
+    return [float(value) for value in q + position + quaternion + [width]]
 
 
 def write_metadata(path: Path, metadata: dict) -> None:
     path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def add_action_chunks(rows: list[dict], chunk_size: int) -> None:
+    if not rows:
+        return
+    last_action = rows[-1].get("action", [])
+    for index, row in enumerate(rows):
+        chunk = []
+        for offset in range(chunk_size):
+            source_index = index + offset
+            if source_index < len(rows):
+                chunk.append(rows[source_index].get("action", []))
+            else:
+                chunk.append(last_action)
+        row["action_chunk"] = chunk
 
 
 def median_image_dt(images: list[tuple[float, Any]], fallback: float) -> float:
@@ -203,6 +219,19 @@ def median_image_dt(images: list[tuple[float, Any]], fallback: float) -> float:
     return float(deltas[len(deltas) // 2])
 
 
+def downsample_by_time(rows: list[tuple[float, Any]], target_hz: float) -> list[tuple[float, Any]]:
+    if target_hz <= 0.0 or not rows:
+        return rows
+    min_dt = 1.0 / target_hz
+    selected = []
+    last_stamp: float | None = None
+    for stamp, msg in rows:
+        if last_stamp is None or stamp - last_stamp >= min_dt * 0.95:
+            selected.append((stamp, msg))
+            last_stamp = stamp
+    return selected
+
+
 def convert_episode(args: argparse.Namespace, bag_dir: Path, manifest_row: dict | None) -> dict:
     topics = {
         args.image_topic,
@@ -212,19 +241,24 @@ def convert_episode(args: argparse.Namespace, bag_dir: Path, manifest_row: dict 
         args.gripper_state_topic,
     }
     messages = read_bag_messages(bag_dir, topics)
-    images = sorted(messages.get(args.image_topic, []), key=lambda item: item[0])
+    raw_images = sorted(messages.get(args.image_topic, []), key=lambda item: item[0])
+    images = downsample_by_time(raw_images, args.target_hz)
     actions = parse_json_messages(messages.get(args.action_topic, []))
     proprios = parse_json_messages(messages.get(args.proprio_topic, []))
     robot_states = parse_json_messages(messages.get(args.robot_state_topic, []))
     gripper_states = parse_json_messages(messages.get(args.gripper_state_topic, []))
-    step_dt = median_image_dt(images, 1.0 / args.default_action_hz)
+    step_dt = median_image_dt(images, 1.0 / args.target_hz)
 
     episode_id = bag_dir.name
     out_dir = args.output_dir.expanduser().resolve() / episode_id
     image_dir = out_dir / "images"
     image_dir.mkdir(parents=True, exist_ok=True)
 
-    task = args.instruction or (manifest_row or {}).get("task") or "pick up the block"
+    task = (
+        args.instruction
+        or (manifest_row or {}).get("task")
+        or "pick up the banana and place it into the plate"
+    )
     success = bool((manifest_row or {}).get("success", False))
     rows = []
     skipped = {"missing_action": 0, "missing_proprio": 0, "bad_image": 0}
@@ -250,13 +284,16 @@ def convert_episode(args: argparse.Namespace, bag_dir: Path, manifest_row: dict 
         if proprio_match is not None:
             proprio_stamp, proprio_payload = proprio_match
             proprio = proprio_from_payload(proprio_payload)
+            if len(proprio) != 15 and robot_match is not None and gripper_match is not None:
+                proprio_stamp = robot_match[0]
+                proprio = proprio_from_robot_and_gripper(robot_match[1], gripper_match[1])
         elif robot_match is not None and gripper_match is not None:
             proprio_stamp = robot_match[0]
             proprio = proprio_from_robot_and_gripper(robot_match[1], gripper_match[1])
         else:
             skipped["missing_proprio"] += 1
             continue
-        if len(proprio) != 8:
+        if len(proprio) != 15:
             skipped["missing_proprio"] += 1
             continue
         row = {
@@ -285,6 +322,7 @@ def convert_episode(args: argparse.Namespace, bag_dir: Path, manifest_row: dict 
 
     if rows:
         rows[-1]["done"] = True
+    add_action_chunks(rows, args.action_chunk_size)
 
     with (out_dir / "data.jsonl").open("w", encoding="utf-8") as stream:
         for row in rows:
@@ -296,14 +334,29 @@ def convert_episode(args: argparse.Namespace, bag_dir: Path, manifest_row: dict 
         "instruction": task,
         "success": success,
         "num_steps": len(rows),
+        "raw_image_count": len(raw_images),
+        "target_hz": args.target_hz,
+        "target_dt_s": 1.0 / args.target_hz,
         "image_topic": args.image_topic,
         "action_topic": args.action_topic,
         "proprio_topic": args.proprio_topic,
         "action_layout": ["dx", "dy", "dz", "drx", "dry", "drz", "gripper_action"],
+        "action_coordinate_frame": "franka_base",
+        "action_frame_id": "fr3_link0",
+        "action_chunk_size": args.action_chunk_size,
         "action_source": "cartesian velocity command integrated over one image step",
         "action_dt_s": step_dt,
         "raw_cartesian_velocity_layout": ["vx", "vy", "vz", "wx", "wy", "wz"],
+        "raw_cartesian_velocity_coordinate_frame": "franka_base",
+        "raw_cartesian_velocity_frame_id": "fr3_link0",
         "proprio_layout": [
+            "q1",
+            "q2",
+            "q3",
+            "q4",
+            "q5",
+            "q6",
+            "q7",
             "ee_x",
             "ee_y",
             "ee_z",
@@ -340,7 +393,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--robot-state-topic", default="/franka/robot_state_json")
     parser.add_argument("--gripper-state-topic", default="/franka/gripper_state_json")
     parser.add_argument("--max-sync-dt", type=float, default=0.15)
-    parser.add_argument("--default-action-hz", type=float, default=15.0)
+    parser.add_argument("--target-hz", type=float, default=10.0)
+    parser.add_argument("--action-chunk-size", type=int, default=16)
     parser.add_argument("--jpeg-quality", type=int, default=95)
     return parser.parse_args()
 

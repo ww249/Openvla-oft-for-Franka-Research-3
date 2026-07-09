@@ -173,8 +173,8 @@ def print_bag_summary(summary: dict, requested_topics: list[str]) -> None:
     if duration_s > 600:
         print("  警告: 录制超过 10 分钟，请确认不是忘记停止。", flush=True)
     camera_count = int(topics.get("/camera/image_raw", {}).get("count", 0))
-    if duration_s > 0 and camera_count / duration_s < 10.0:
-        print("  警告: 相机平均帧率低于 10 Hz。", flush=True)
+    if duration_s > 0 and camera_count / duration_s < 8.0:
+        print("  警告: 相机平均帧率低于 8 Hz，明显低于 10 Hz 目标。", flush=True)
 
 
 class EpisodeRecorder:
@@ -187,6 +187,7 @@ class EpisodeRecorder:
         self.camera_resolution = args.camera_resolution
         self.camera_fps = args.camera_fps
         self.control_rate_hz = args.control_rate_hz
+        self.action_rate_hz = args.action_rate_hz
         self.operator = args.operator
         self.notes = args.notes
         self.process: subprocess.Popen | None = None
@@ -316,6 +317,7 @@ class EpisodeRecorder:
             "robot": "Franka Research 3",
             "gripper": "Franka Hand",
             "control_rate_hz": self.control_rate_hz,
+            "action_rate_hz": self.action_rate_hz,
             "operator": self.operator,
             "notes": self.notes,
             "topics": self.topics,
@@ -345,8 +347,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--topics", nargs="+", default=DEFAULT_TOPICS)
     parser.add_argument("--camera-device", default="/dev/video4")
     parser.add_argument("--camera-resolution", default="1280x720")
-    parser.add_argument("--camera-fps", type=float, default=15.0)
-    parser.add_argument("--control-rate-hz", type=float, default=15.0)
+    parser.add_argument("--camera-fps", type=float, default=30.0)
+    parser.add_argument("--control-rate-hz", type=float, default=100.0)
+    parser.add_argument("--action-rate-hz", type=float, default=10.0)
     parser.add_argument("--operator", default="ww")
     parser.add_argument("--notes", default="")
     return parser.parse_args()

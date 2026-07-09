@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -40,6 +41,7 @@ HTML = r"""<!doctype html>
     header h1 { font-size: 17px; margin: 0; font-weight: 650; }
     header button, .button { border: 1px solid var(--line); background: #fff; color: var(--text); height: 30px; padding: 0 10px; border-radius: 6px; cursor: pointer; }
     header button.primary, .button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+    header button.danger, .button.danger { background: var(--bad); color: #fff; border-color: var(--bad); }
     main { display: grid; grid-template-columns: 330px minmax(0, 1fr); min-height: calc(100vh - 49px); }
     aside { border-right: 1px solid var(--line); background: var(--panel); overflow: auto; }
     .filters { padding: 12px; display: flex; gap: 8px; border-bottom: 1px solid var(--line); }
@@ -88,7 +90,10 @@ HTML = r"""<!doctype html>
     <h1>Franka 数据回放</h1>
     <button onclick="loadEpisodes()">刷新</button>
     <button class="primary" onclick="convertSelected()">转换当前</button>
+    <button onclick="validateSelected()">校验当前</button>
     <button onclick="makeVideo()">生成视频</button>
+    <button onclick="exportRlds()">导出RLDS</button>
+    <button class="danger" onclick="deleteSelected()">删除当前</button>
     <span id="status" class="notice"></span>
   </header>
   <main>
@@ -133,12 +138,14 @@ HTML = r"""<!doctype html>
             <div class="tabs">
               <button class="active" onclick="tab('topics')">Topic</button>
               <button onclick="tab('step')">Step</button>
+              <button onclick="tab('validation')">校验</button>
               <button onclick="tab('meta')">Metadata</button>
               <button onclick="tab('logs')">日志</button>
             </div>
             <div class="body">
               <div id="tab-topics"></div>
               <div id="tab-step" class="hidden"></div>
+              <div id="tab-validation" class="hidden"></div>
               <div id="tab-meta" class="hidden"><pre id="metaPre"></pre></div>
               <div id="tab-logs" class="hidden"><pre id="logPre"></pre></div>
             </div>
@@ -229,9 +236,11 @@ function renderDetail() {
     stat('OpenVLA Steps', conv.steps || '-') +
     stat('Action维度', conv.action_len || '-') +
     stat('Proprio维度', conv.proprio_len || '-') +
+    stat('Chunk长度', conv.action_chunk_len || '-') +
     stat('缺Action', conv.missing_action ?? '-') +
     stat('缺Proprio', conv.missing_proprio ?? '-');
   renderTopics();
+  renderValidation();
   renderStep(0);
   document.getElementById('metaPre').textContent = JSON.stringify(detail.metadata, null, 2);
   document.getElementById('logPre').textContent = detail.rosbag_log || '无日志';
@@ -289,7 +298,7 @@ function togglePlay() {
     let next = Number(slider.value) + 1;
     if (next >= detail.frames.length) next = 0;
     showFrame(next);
-  }, 1000 / 15);
+  }, 1000 / 10);
 }
 function showImages() {
   document.getElementById('imageBox').classList.remove('hidden');
@@ -306,11 +315,26 @@ function showVideo() {
 }
 function tab(name) {
   for (const b of document.querySelectorAll('.tabs button')) b.classList.remove('active');
-  for (const id of ['topics','step','meta','logs']) document.getElementById('tab-' + id).classList.add('hidden');
+  for (const id of ['topics','step','validation','meta','logs']) document.getElementById('tab-' + id).classList.add('hidden');
   const buttons = Array.from(document.querySelectorAll('.tabs button'));
-  const idx = ['topics','step','meta','logs'].indexOf(name);
+  const idx = ['topics','step','validation','meta','logs'].indexOf(name);
   if (buttons[idx]) buttons[idx].classList.add('active');
   document.getElementById('tab-' + name).classList.remove('hidden');
+}
+function renderValidation() {
+  const checks = (detail.validation && detail.validation.checks) || [];
+  if (!checks.length) {
+    document.getElementById('tab-validation').innerHTML = '<p class="notice">暂无校验结果。</p>';
+    return;
+  }
+  let html = '<table><thead><tr><th>状态</th><th>项目</th><th>说明</th></tr></thead><tbody>';
+  for (const check of checks) {
+    const klass = check.status === 'ok' ? 'ok' : check.status === 'warn' ? 'warn' : 'bad';
+    const label = check.status === 'ok' ? '通过' : check.status === 'warn' ? '警告' : '失败';
+    html += `<tr><td><span class="tag ${klass}">${label}</span></td><td>${check.name}</td><td>${check.message}</td></tr>`;
+  }
+  html += '</tbody></table>';
+  document.getElementById('tab-validation').innerHTML = html;
 }
 async function convertSelected() {
   if (!current) return;
@@ -320,6 +344,13 @@ async function convertSelected() {
   await loadDetail(current);
   setStatus('转换完成');
 }
+async function validateSelected() {
+  if (!current) return;
+  setStatus('校验中...');
+  await loadDetail(current);
+  tab('validation');
+  setStatus('校验完成');
+}
 async function makeVideo() {
   if (!current) return;
   setStatus('生成视频中...');
@@ -327,6 +358,24 @@ async function makeVideo() {
   await loadDetail(current);
   showVideo();
   setStatus('视频已生成');
+}
+async function exportRlds() {
+  setStatus('导出 RLDS builder 中...');
+  const result = await api('/api/export_rlds', {method:'POST', body: JSON.stringify({})});
+  setStatus(`RLDS builder 已生成: ${result.dataset_name}, episodes=${result.num_episodes}`);
+}
+async function deleteSelected() {
+  if (!current) return;
+  const message = `确认删除 ${current}？\\n\\n会删除 raw bag、rosbag日志、转换结果和 episodes.jsonl 中的记录。`;
+  if (!confirm(message)) return;
+  setStatus('删除中...');
+  await api('/api/delete', {method:'POST', body: JSON.stringify({id: current})});
+  current = null;
+  detail = null;
+  document.getElementById('detail').classList.add('hidden');
+  document.getElementById('empty').classList.remove('hidden');
+  await loadEpisodes();
+  setStatus('已删除');
 }
 loadEpisodes();
 </script>
@@ -435,9 +484,70 @@ def converted_summary(openvla_dir: Path) -> dict[str, Any] | None:
         "steps": len(rows),
         "action_len": len(first.get("action", [])),
         "proprio_len": len(first.get("proprio", [])),
+        "action_chunk_len": len(first.get("action_chunk", [])),
         "missing_action": skipped.get("missing_action", 0),
         "missing_proprio": skipped.get("missing_proprio", 0),
     }
+
+
+def validation_summary(state: BrowserState, episode_id: str) -> dict[str, Any]:
+    bag_dir = state.rosbags / episode_id
+    openvla_dir = state.openvla / episode_id
+    topics = topic_summary(bag_dir)
+    summary = human_episode_summary(state, bag_dir)
+    converted = converted_summary(openvla_dir)
+    checks = []
+
+    def add(status: str, name: str, message: str) -> None:
+        checks.append({"status": status, "name": name, "message": message})
+
+    required_topics = [
+        "/camera/image_raw",
+        "/camera/camera_info",
+        "/joint_states",
+        "/teleop/action_json",
+        "/franka/ee_pose_json",
+        "/franka/proprio_json",
+        "/franka/robot_state_json",
+        "/franka/gripper_state_json",
+    ]
+    missing = [topic for topic in required_topics if int((topics.get(topic) or {}).get("count", 0)) == 0]
+    add("ok" if not missing else "bad", "必录 topic", "全部存在" if not missing else "缺少: " + ", ".join(missing))
+
+    duration = float(summary.get("duration_s") or 0.0)
+    image_count = int((topics.get("/camera/image_raw") or {}).get("count", 0))
+    action_count = int((topics.get("/teleop/action_json") or {}).get("count", 0))
+    proprio_count = int((topics.get("/franka/proprio_json") or {}).get("count", 0))
+    image_hz = image_count / duration if duration > 0.0 else 0.0
+    action_hz = action_count / duration if duration > 0.0 else 0.0
+    proprio_hz = proprio_count / duration if duration > 0.0 else 0.0
+    add("ok" if 24.0 <= image_hz <= 33.0 else "warn", "Raw相机频率", f"{image_hz:.2f} Hz，目标 30 Hz")
+    add("ok" if 8.0 <= action_hz <= 12.0 else "warn", "Raw Action频率", f"{action_hz:.2f} Hz，目标 10 Hz")
+    add("ok" if 80.0 <= proprio_hz <= 120.0 else "warn", "Raw Proprio频率", f"{proprio_hz:.2f} Hz，目标 100 Hz")
+
+    if converted is None:
+        add("warn", "OpenVLA转换", "尚未转换，点击“转换当前”后可检查 step/action/proprio/chunk")
+    else:
+        steps = int(converted.get("steps") or 0)
+        action_len = int(converted.get("action_len") or 0)
+        proprio_len = int(converted.get("proprio_len") or 0)
+        chunk_len = int(converted.get("action_chunk_len") or 0)
+        missing_action = int(converted.get("missing_action") or 0)
+        missing_proprio = int(converted.get("missing_proprio") or 0)
+        metadata = read_json(openvla_dir / "metadata.json", {}) or {}
+        target_hz = float(metadata.get("target_hz") or 0.0)
+        missing_ratio = missing_action / max(image_count, 1)
+        add("ok" if steps > 0 else "bad", "Step数量", f"{steps} steps")
+        add("ok" if action_len == 7 else "bad", "Action维度", f"{action_len}，期望 7")
+        add("ok" if proprio_len == 15 else "bad", "Proprio维度", f"{proprio_len}，期望 15")
+        add("ok" if chunk_len == 16 else "bad", "Action chunk", f"{chunk_len}，期望 16")
+        add("ok" if abs(target_hz - 10.0) <= 0.1 else "warn", "OpenVLA目标频率", f"{target_hz:.2f} Hz，期望 10 Hz")
+        add("ok" if missing_ratio <= 0.02 else "warn", "缺失Action", f"{missing_action} 帧，占图像 {missing_ratio * 100:.2f}%")
+        add("ok" if missing_proprio == 0 else "warn", "缺失Proprio", f"{missing_proprio} 帧")
+
+    rank = {"ok": 0, "warn": 1, "bad": 2}
+    overall = max(checks, key=lambda item: rank[item["status"]])["status"] if checks else "warn"
+    return {"overall": overall, "checks": checks}
 
 
 def frame_rows(openvla_dir: Path) -> list[dict[str, Any]]:
@@ -497,7 +607,7 @@ def make_video(state: BrowserState, episode_id: str) -> dict[str, Any]:
         convert_episode(state, episode_id)
     video = openvla_dir / "replay.mp4"
     command = (
-        "ffmpeg -y -framerate 15 "
+        "ffmpeg -y -framerate 10 "
         f"-i {shell_quote(str(openvla_dir / 'images' / '%06d.jpg'))} "
         "-c:v libx264 -pix_fmt yuv420p "
         f"{shell_quote(str(video))}"
@@ -506,6 +616,66 @@ def make_video(state: BrowserState, episode_id: str) -> dict[str, Any]:
     if result.returncode != 0:
         raise RuntimeError(result.stdout)
     return {"video": str(video), "output": result.stdout}
+
+
+def export_rlds(state: BrowserState) -> dict[str, Any]:
+    command = (
+        "source /opt/ros/humble/setup.bash && "
+        "source ros2_ws/install/setup.bash && "
+        "ros2 run franka_data_collection convert_rosbag_to_openvla "
+        "--input datasets/rosbags "
+        "--output-dir datasets/openvla_intermediate "
+        "--target-hz 10 "
+        "--action-chunk-size 16 && "
+        "ros2 run franka_data_collection export_openvla_rlds "
+        "--input datasets/openvla_intermediate "
+        "--output-dir datasets/rlds "
+        "--dataset-name franka_banana_rlds"
+    )
+    result = run_command(command, state.root)
+    if result.returncode != 0:
+        raise RuntimeError(result.stdout)
+    manifest_path = state.root / "datasets" / "rlds" / "franka_banana_rlds" / "rlds_manifest.json"
+    manifest = read_json(manifest_path, {}) or {}
+    manifest["output"] = result.stdout
+    return manifest
+
+
+def delete_episode(state: BrowserState, episode_id: str) -> dict[str, Any]:
+    if "/" in episode_id or episode_id in {"", ".", ".."}:
+        raise ValueError("invalid episode id")
+    bag_dir = state.rosbags / episode_id
+    openvla_dir = state.openvla / episode_id
+    log_path = state.rosbags / f"{episode_id}.rosbag.log"
+    removed = []
+
+    for path in [bag_dir, openvla_dir]:
+        if path.exists():
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+            removed.append(str(path))
+    if log_path.exists():
+        log_path.unlink()
+        removed.append(str(log_path))
+
+    manifest = state.rosbags / "episodes.jsonl"
+    if manifest.exists():
+        kept = []
+        for line in manifest.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                kept.append(line)
+                continue
+            if row.get("episode_id") != episode_id:
+                kept.append(json.dumps(row, ensure_ascii=False))
+        manifest.write_text(("\n".join(kept) + "\n") if kept else "", encoding="utf-8")
+        removed.append(str(manifest) + " entry")
+    return {"removed": removed}
 
 
 def shell_quote(value: str) -> str:
@@ -562,6 +732,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(convert_episode(self.state, str(payload.get("id", ""))))
             elif parsed.path == "/api/make_video":
                 self.send_json(make_video(self.state, str(payload.get("id", ""))))
+            elif parsed.path == "/api/export_rlds":
+                self.send_json(export_rlds(self.state))
+            elif parsed.path == "/api/delete":
+                self.send_json(delete_episode(self.state, str(payload.get("id", ""))))
             else:
                 self.send_error(HTTPStatus.NOT_FOUND)
         except Exception as exc:
@@ -595,6 +769,7 @@ class Handler(BaseHTTPRequestHandler):
                 "metadata": metadata,
                 "converted": bool(frames),
                 "converted_summary": converted_summary(openvla_dir),
+                "validation": validation_summary(self.state, episode_id),
                 "frames": frames,
                 "video_abs": str(video.resolve()) if video.exists() else "",
                 "rosbag_log": log_text,

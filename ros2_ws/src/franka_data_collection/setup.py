@@ -26,6 +26,7 @@ setup(
             "opencv_camera_publisher = franka_data_collection.opencv_camera_publisher:main",
             "state_jsonl_bridge = franka_data_collection.state_jsonl_bridge:main",
             "convert_rosbag_to_openvla = franka_data_collection.convert_rosbag_to_openvla:main",
+            "export_openvla_rlds = franka_data_collection.export_openvla_rlds:main",
         ],
     },
 )

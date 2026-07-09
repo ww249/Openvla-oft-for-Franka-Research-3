@@ -20,12 +20,23 @@ class OpenCVCameraPublisher(Node):
         self.cap = cv2.VideoCapture(self.camera, cv2.CAP_V4L2)
         if not self.cap.isOpened():
             raise RuntimeError(f"failed to open /dev/video{self.camera}")
+        if args.fourcc:
+            self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*args.fourcc))
         if args.width:
             self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
         if args.height:
             self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
+        if args.fps:
+            self.cap.set(cv2.CAP_PROP_FPS, args.fps)
         for _ in range(max(args.warmup, 0)):
             self.cap.read()
+        actual_width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        actual_height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        actual_fps = float(self.cap.get(cv2.CAP_PROP_FPS))
+        self.get_logger().info(
+            f"/dev/video{self.camera}: capture {actual_width}x{actual_height} "
+            f"driver_fps={actual_fps:.1f}, ros_publish_fps={args.fps:.1f}"
+        )
         self.timer = self.create_timer(1.0 / args.fps, self.publish_frame)
 
     def publish_frame(self) -> None:
@@ -70,7 +81,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--frame-id", default="external_camera")
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)
-    parser.add_argument("--fps", type=float, default=15.0)
+    parser.add_argument("--fps", type=float, default=30.0)
+    parser.add_argument("--fourcc", default="")
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--encoding", choices=["rgb8", "bgr8"], default="rgb8")
     return parser.parse_args()

@@ -16,14 +16,22 @@ class StateJsonlBridge(Node):
         self.path = args.state_jsonl.expanduser().resolve()
         self.offset = 0
         self.joint_names = [f"fr3_joint{i}" for i in range(1, 8)]
+        self.publish_rate_hz = max(float(args.publish_rate_hz), 1e-6)
+        self.action_rate_hz = max(float(args.action_rate_hz), 0.0)
+        self.action_period_s = 1.0 / self.action_rate_hz if self.action_rate_hz > 0.0 else 0.0
+        self.action_stride = max(1, round(self.publish_rate_hz / self.action_rate_hz)) if self.action_rate_hz > 0.0 else 1
+        self.rows_seen = 0
+        self.last_action_stamp: float | None = None
         self.action_pub = self.create_publisher(String, args.action_topic, 10)
         self.robot_pub = self.create_publisher(String, args.robot_state_topic, 10)
         self.gripper_pub = self.create_publisher(String, args.gripper_state_topic, 10)
         self.ee_pose_pub = self.create_publisher(String, args.ee_pose_topic, 10)
         self.proprio_pub = self.create_publisher(String, args.proprio_topic, 10)
         self.joint_pub = self.create_publisher(JointState, args.joint_state_topic, 10)
-        self.timer = self.create_timer(1.0 / args.publish_rate_hz, self.publish_new_rows)
-        self.get_logger().info(f"bridging state JSONL: {self.path}")
+        self.timer = self.create_timer(1.0 / self.publish_rate_hz, self.publish_new_rows)
+        self.get_logger().info(
+            f"bridging state JSONL: {self.path}; state={self.publish_rate_hz:g} Hz, action={self.action_rate_hz:g} Hz"
+        )
 
     def read_new_rows(self) -> list[dict]:
         if not self.path.exists():
@@ -47,6 +55,23 @@ class StateJsonlBridge(Node):
         except OSError as exc:
             self.get_logger().warning(f"failed to read {self.path}: {exc}")
         return rows
+
+    def should_publish_action(self, row: dict) -> bool:
+        if self.action_rate_hz <= 0.0:
+            return False
+        if self.action_rate_hz >= self.publish_rate_hz:
+            return True
+        try:
+            stamp = float(row.get("stamp"))
+        except (TypeError, ValueError):
+            return (self.rows_seen - 1) % self.action_stride == 0
+        if self.last_action_stamp is None or stamp < self.last_action_stamp:
+            self.last_action_stamp = stamp
+            return True
+        if stamp - self.last_action_stamp >= self.action_period_s - 1e-6:
+            self.last_action_stamp = stamp
+            return True
+        return False
 
     @staticmethod
     def pose_from_transform(values: list[float]) -> dict:
@@ -91,6 +116,7 @@ class StateJsonlBridge(Node):
 
     def publish_new_rows(self) -> None:
         for row in self.read_new_rows():
+            self.rows_seen += 1
             stamp = self.get_clock().now().to_msg()
             q = [float(value) for value in row.get("q", [])]
             dq = [float(value) for value in row.get("dq", [])]
@@ -145,14 +171,21 @@ class StateJsonlBridge(Node):
             self.ee_pose_pub.publish(ee_pose_msg)
 
             proprio = []
-            if pose["position"] and pose["quaternion_xyzw"]:
-                proprio = pose["position"] + pose["quaternion_xyzw"] + [gripper_payload["width"]]
+            if len(q) == 7 and pose["position"] and pose["quaternion_xyzw"]:
+                proprio = q[:7] + pose["position"] + pose["quaternion_xyzw"] + [gripper_payload["width"]]
             proprio_msg = String()
             proprio_msg.data = json.dumps(
                 {
                     "stamp": row.get("stamp"),
                     "proprio": proprio,
                     "layout": [
+                        "q1",
+                        "q2",
+                        "q3",
+                        "q4",
+                        "q5",
+                        "q6",
+                        "q7",
                         "ee_x",
                         "ee_y",
                         "ee_z",
@@ -177,11 +210,14 @@ class StateJsonlBridge(Node):
                     "gripper_action": gripper_action,
                     "gripper_width": gripper_payload["width"],
                     "gripper_is_grasped": gripper_payload["is_grasped"],
+                    "frame_id": "fr3_link0",
+                    "coordinate_frame": "franka_base",
                     "source": "safe_controls_state_jsonl",
                 },
                 separators=(",", ":"),
             )
-            self.action_pub.publish(action_msg)
+            if self.should_publish_action(row):
+                self.action_pub.publish(action_msg)
 
 
 def parse_args() -> argparse.Namespace:
@@ -192,7 +228,8 @@ def parse_args() -> argparse.Namespace:
         default=Path("datasets/live/franka_fci_state.jsonl"),
         help="JSONL file written by safe_controls/keyboard_cartesian_velocity.",
     )
-    parser.add_argument("--publish-rate-hz", type=float, default=50.0)
+    parser.add_argument("--publish-rate-hz", type=float, default=100.0)
+    parser.add_argument("--action-rate-hz", type=float, default=10.0)
     parser.add_argument("--joint-state-topic", default="/joint_states")
     parser.add_argument("--action-topic", default="/teleop/action_json")
     parser.add_argument("--robot-state-topic", default="/franka/robot_state_json")

@@ -3,8 +3,7 @@
 这套流程使用 `safe_controls` 直接控制真实机械臂，ROS2 只负责发布相机、桥接状态/动作、录制 rosbag。
 
 
-guvcview -d /dev/video4
-事实查看相机画面
+
 
 ## 开始前检查
 
@@ -40,16 +39,17 @@ python3 robot_runtime/camera_probe.py --devices 4 --width 1280 --height 720 --wa
 第一版数据格式固定为：
 
 ```text
-图像:      /camera/image_raw，1280x720，15 Hz，rgb8
-proprio:   8 维 [ee_x, ee_y, ee_z, ee_qx, ee_qy, ee_qz, ee_qw, gripper_width]
-action:    7 维 [dx, dy, dz, drx, dry, drz, gripper_action]
+原始采集:  /camera/image_raw，1280x720，30 Hz，rgb8
+proprio:   15 维 [q1..q7, ee_x, ee_y, ee_z, ee_qx, ee_qy, ee_qz, ee_qw, gripper_width]
+action:    7 维 [dx, dy, dz, drx, dry, drz, gripper_action]，坐标系为 Franka base / fr3_link0
+训练导出:  转换阶段下采样到 10 Hz，action_chunk 长度 16，每个元素都是 7 维 action
 语言指令:  每条 episode 的 --task
 ```
 
 采集时 rosbag 里记录的是控制程序真实发出的笛卡尔速度命令：
 
 ```text
-/teleop/action_json: [vx, vy, vz, wx, wy, wz, gripper_action]
+/teleop/action_json: [vx, vy, vz, wx, wy, wz, gripper_action]，坐标系为 Franka base / fr3_link0
 ```
 
 后处理转换时会自动把速度命令按图像 step 时间积分成 OpenVLA 训练用的 delta action：
@@ -75,6 +75,129 @@ datasets/rosbags/<episode_id>/
   *.db3           rosbag 数据
 ```
 
+## 当前数据采集参数总表
+
+### 任务与目录
+
+```text
+任务指令: pick up the banana and place it into the plate
+机器人: Franka Research 3
+机器人 IP: 192.168.0.110
+相机设备: /dev/video4
+raw bag 输出: datasets/rosbags
+实时状态 JSONL: datasets/live/franka_fci_state.jsonl
+OpenVLA 中间格式输出: datasets/openvla_intermediate
+RLDS/TFDS builder 输出: datasets/rlds/franka_banana_rlds
+```
+
+### Raw ROS2 采集参数
+
+```text
+相机 topic: /camera/image_raw
+相机信息 topic: /camera/camera_info
+相机分辨率: 1280 x 720
+相机编码: rgb8
+相机 ROS 发布频率: 30 Hz
+相机底层 fourcc: 不强制；节点会打印 driver_fps 和 ros_publish_fps
+
+Franka state / joint state / proprio 原始采样频率: 100 Hz
+Action 原始采样频率: 10 Hz
+状态 JSONL 写入频率: 100 Hz
+state_jsonl_bridge ROS 状态发布频率: 100 Hz
+state_jsonl_bridge ROS action 发布频率: 10 Hz
+rosbag storage: sqlite3
+```
+
+必录 topic：
+
+```text
+/camera/image_raw
+/camera/camera_info
+/joint_states
+/teleop/action_json
+/franka/ee_pose_json
+/franka/proprio_json
+/franka/robot_state_json
+/franka/gripper_state_json
+```
+
+### OpenVLA 中间格式参数
+
+```text
+转换输入: datasets/rosbags
+转换输出: datasets/openvla_intermediate
+转换目标频率: 10 Hz
+action 维度: 7
+proprio 维度: 15
+action_chunk 长度: 16
+action_chunk 形状: 16 x 7
+gripper_action: 1=open, -1=close/grasp, 0=no-op
+```
+
+`proprio`：
+
+```text
+[q1, q2, q3, q4, q5, q6, q7, ee_x, ee_y, ee_z, ee_qx, ee_qy, ee_qz, ee_qw, gripper_width]
+```
+
+`action`：
+
+```text
+[dx, dy, dz, drx, dry, drz, gripper_action]
+坐标系: Franka base / fr3_link0
+```
+
+### RLDS/TFDS 导出参数
+
+```text
+dataset_name: franka_banana_rlds
+builder 目录: datasets/rlds/franka_banana_rlds
+observation.image: RGB 图像
+observation.state/proprio: 15 维
+action: 16 x 7 action chunk
+action_single: 当前 7 维 action
+language instruction: pick up the banana and place it into the plate
+```
+
+### 机械臂控制参数
+
+```text
+控制程序: safe_controls/build/keyboard_cartesian_velocity
+线速度命令参数: 0.045 m/s
+最大允许线速度参数: 0.15 m/s
+线加速度 ramp limit: 0.35 m/s^2
+夹爪绕 tool Z 旋转角速度: 0.20 rad/s
+角加速度 ramp limit: 0.7 rad/s^2
+夹物后速度缩放: 1.0
+无按键 watchdog: 120 ms
+payload mass 参数: 0.0 kg
+安全上抬距离: 0.05 m
+安全上抬速度: 0.025 m/s
+```
+
+夹爪参数：
+
+```text
+夹爪单步开合: 0.005 m
+夹爪 move 速度: 0.04 m/s
+grasp target width: 0.0 m
+grasp speed: 0.04 m/s
+grasp force: 30 N
+grasp 成功宽度阈值: final width > 0.01 m
+```
+
+reset 参数：
+
+```text
+默认位姿文件: safe_controls/config/franka_reset_default_q.txt
+reset 最大关节变化量: 2.5 rad
+reset 最大关节速度: 0.22 rad/s
+reset 最短时长: 3.0 s
+reset 最长时长: 30.0 s
+```
+
+guvcview -d /dev/video4
+事实查看相机画面
 ## 终端 1：启动相机
 
 ```bash
@@ -86,7 +209,7 @@ ros2 run franka_data_collection opencv_camera_publisher \
   --camera 4 \
   --width 1280 \
   --height 720 \
-  --fps 15 \
+  --fps 30 \
   --encoding rgb8
 ```
 
@@ -97,7 +220,7 @@ source /opt/ros/humble/setup.bash
 ros2 topic hz /camera/image_raw
 ```
 
-期望帧率约为 `15 Hz`。
+期望 ROS topic 发布帧率约为 `30 Hz`。后续转换 OpenVLA/RLDS 时会下采样到 `10 Hz`。
 
 ## 终端 2：启动状态桥接
 
@@ -127,7 +250,7 @@ ros2 run franka_data_collection state_jsonl_bridge \
 ```text
 /camera/image_raw        第三视角 RGB 图像
 /teleop/action_json      7 维动作 [vx, vy, vz, wx, wy, wz, gripper_action]
-/franka/proprio_json     8 维 proprio [ee_x, ee_y, ee_z, ee_qx, ee_qy, ee_qz, ee_qw, gripper_width]
+/franka/proprio_json     15 维 proprio [q1..q7, ee_x, ee_y, ee_z, ee_qx, ee_qy, ee_qz, ee_qw, gripper_width]
 ```
 
 `gripper_action` 约定为：
@@ -146,7 +269,7 @@ source /opt/ros/humble/setup.bash
 source ros2_ws/install/setup.bash
 
 ros2 run franka_data_collection episode_bag_recorder \
-  --task "pick up the block" \
+  --task "pick up the banana and place it into the plate" \
   --output-dir datasets/rosbags \
   --topics \
   /camera/image_raw \
@@ -298,7 +421,7 @@ tail -1 datasets/rosbags/episodes.jsonl
 /joint_states              7 个关节角和速度
 /teleop/action_json        真实控制动作，7 维
 /franka/ee_pose_json       末端位置 + 四元数
-/franka/proprio_json       OpenVLA 直接使用的 8 维 proprio
+/franka/proprio_json       OpenVLA 直接使用的 15 维 proprio
 /franka/robot_state_json   原始 Franka 状态，含 q/dq/O_T_EE
 /franka/gripper_state_json 夹爪宽度、grasp 状态、carry 状态
 ```
@@ -396,7 +519,7 @@ ros2 topic hz /franka/proprio_json
 ```text
 /camera/image_raw      画面里夹爪、物体、目标区域是否完整
 /teleop/action_json    action 是否有 7 维，gripper_action 是否符合 1/-1/0 约定
-/franka/proprio_json   proprio 是否有 8 维
+/franka/proprio_json   proprio 是否有 15 维
 /franka/gripper_state_json  抓取时 width/is_grasped/carrying_object 是否合理
 ```
 
@@ -411,7 +534,9 @@ source ros2_ws/install/setup.bash
 
 ros2 run franka_data_collection convert_rosbag_to_openvla \
   --input datasets/rosbags \
-  --output-dir datasets/openvla_intermediate
+  --output-dir datasets/openvla_intermediate \
+  --target-hz 10 \
+  --action-chunk-size 16
 ```
 
 输出结构：
@@ -436,13 +561,16 @@ image_t + proprio_t + instruction -> action_t
 转换器会把控制程序记录的笛卡尔速度命令积分成每个图像 step 的 delta pose：
 
 ```text
-action = [dx, dy, dz, drx, dry, drz, gripper_action]
+action = [dx, dy, dz, drx, dry, drz, gripper_action]  # Franka base / fr3_link0
+action_chunk = [action_t, action_t+1, ..., action_t+15]
 ```
+
+注意：raw bag 按 30Hz 录制，转换器默认用 `--target-hz 10` 下采样，所以 `data.jsonl` 和后续 RLDS/TFDS 数据按 10Hz 训练节奏组织。
 
 同时保留调试字段：
 
 ```text
-cartesian_velocity_command = [vx, vy, vz, wx, wy, wz]
+cartesian_velocity_command = [vx, vy, vz, wx, wy, wz]  # Franka base / fr3_link0
 ```
 
 字段包含：
@@ -452,8 +580,9 @@ step_id
 timestamp
 image_path
 instruction
-proprio      8 维
+proprio      15 维
 action       7 维
+action_chunk 16 x 7
 done
 success
 q / dq / ee_pose / gripper_state  调试用附加字段
@@ -465,7 +594,9 @@ q / dq / ee_pose / gripper_state  调试用附加字段
 latest="$(ls -td datasets/rosbags/20* | head -1)"
 ros2 run franka_data_collection convert_rosbag_to_openvla \
   --input "$latest" \
-  --output-dir datasets/openvla_intermediate
+  --output-dir datasets/openvla_intermediate \
+  --target-hz 10 \
+  --action-chunk-size 16
 ```
 
 转换完成后检查最新输出：
@@ -497,7 +628,7 @@ PY
 
 ```text
 steps > 0
-proprio_len = 8
+proprio_len = 15
 action_len = 7
 done_first = False
 done_last = True
@@ -528,10 +659,10 @@ head -1 "$ep/data.jsonl" | python3 -m json.tool
 xdg-open "$ep/images/000000.jpg"
 ```
 
-生成 15Hz 预览视频：
+生成 10Hz 预览视频：
 
 ```bash
-ffmpeg -y -framerate 15 \
+ffmpeg -y -framerate 10 \
   -i "$ep/images/%06d.jpg" \
   -c:v libx264 \
   -pix_fmt yuv420p \
@@ -539,6 +670,49 @@ ffmpeg -y -framerate 15 \
 
 xdg-open "$ep/replay.mp4"
 ```
+
+## 导出 OpenVLA-OFT RLDS/TFDS Builder
+
+先确保已经生成 OpenVLA 中间格式：
+
+```bash
+cd ~/Codes/Franka
+source /opt/ros/humble/setup.bash
+source ros2_ws/install/setup.bash
+
+ros2 run franka_data_collection convert_rosbag_to_openvla \
+  --input datasets/rosbags \
+  --output-dir datasets/openvla_intermediate \
+  --target-hz 10 \
+  --action-chunk-size 16
+```
+
+然后导出 RLDS/TFDS builder：
+
+```bash
+ros2 run franka_data_collection export_openvla_rlds \
+  --input datasets/openvla_intermediate \
+  --output-dir datasets/rlds \
+  --dataset-name franka_banana_rlds
+```
+
+输出目录：
+
+```text
+datasets/rlds/franka_banana_rlds/
+  franka_banana_rlds_dataset_builder.py
+  rlds_manifest.json
+  README.md
+```
+
+在安装了 `tensorflow_datasets` 的训练环境中构建 TFDS/RLDS：
+
+```bash
+cd datasets/rlds
+tfds build franka_banana_rlds
+```
+
+当前采集机没有安装 TensorFlow/TFDS，所以这里先生成 builder 包；训练服务器或 OpenVLA-OFT 环境里再运行 `tfds build`。
 
 如果要给最新转换的 episode 生成视频：
 
@@ -548,7 +722,7 @@ cd ~/Codes/Franka
 ep="$(ls -td datasets/openvla_intermediate/20* | head -1)"
 echo "$ep"
 
-ffmpeg -y -framerate 15 \
+ffmpeg -y -framerate 10 \
   -i "$ep/images/%06d.jpg" \
   -c:v libx264 \
   -pix_fmt yuv420p \
@@ -587,11 +761,14 @@ UI 支持：
 查看每个 topic 的消息数、频率、类型
 查看 metadata.json 和 rosbag 日志
 一键转换当前 episode 为 OpenVLA 中间格式
+校验 topic、频率、action/proprio 维度、action_chunk 长度和缺失帧比例
 查看每个 step 的 image / action / proprio / gripper_state
 拖动滑条逐帧看图像
-点击播放按 15Hz 浏览图像序列
+点击播放按 10Hz 浏览转换后的图像序列
 一键生成 replay.mp4
 在页面内播放 replay.mp4
+删除当前 episode 的 raw bag、rosbag 日志、转换结果和 manifest 记录
+一键导出 RLDS/TFDS builder 包
 ```
 
 注意：
@@ -600,6 +777,8 @@ UI 支持：
 UI 只读取 datasets/rosbags 和 datasets/openvla_intermediate
 点击“转换当前”会调用 convert_rosbag_to_openvla
 点击“生成视频”会调用 ffmpeg
+点击“导出RLDS”会调用 export_openvla_rlds 生成 datasets/rlds/franka_banana_rlds
+点击“删除当前”需要二次确认并输入 DELETE
 如果端口 7860 被占用，可以换端口：
 ```
 
@@ -613,12 +792,15 @@ python3 scripts/franka_data_browser.py --port 7861
 
 ```text
 [ ] rosbag 每条 episode 都包含 8 个必录 topic
-[ ] /camera/image_raw 平均帧率接近 15 Hz
+[ ] /camera/image_raw 原始采集平均帧率接近 30 Hz
+[ ] /joint_states、/franka/proprio_json 原始采样频率接近 100 Hz
+[ ] /teleop/action_json 原始采样频率接近 10 Hz
 [ ] 图像里夹爪、物体、目标区域全程不出画
 [ ] metadata.json 的 success 标记正确
 [ ] 转换后 data.jsonl 的 step 数大于 0
-[ ] proprio 是 8 维
+[ ] proprio 是 15 维
 [ ] action 是 7 维
+[ ] action_chunk 是 16 x 7
 [ ] gripper_action 方向一致：1=open，-1=close
 [ ] done 只在最后一步为 True
 [ ] action 没有异常大值
