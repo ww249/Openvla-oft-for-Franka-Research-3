@@ -70,6 +70,8 @@ class {class_name}(tfds.core.GeneratorBasedBuilder):
                 for line in (episode_dir / "data.jsonl").read_text(encoding="utf-8").splitlines()
                 if line.strip()
             ]
+            if not rows:
+                continue
             steps = []
             for step_index, row in enumerate(rows):
                 image_path = episode_dir / row["image_path"]

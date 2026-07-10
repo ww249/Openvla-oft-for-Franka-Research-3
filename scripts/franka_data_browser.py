@@ -46,6 +46,10 @@ HTML = r"""<!doctype html>
     aside { border-right: 1px solid var(--line); background: var(--panel); overflow: auto; }
     .filters { padding: 12px; display: flex; gap: 8px; border-bottom: 1px solid var(--line); }
     .filters input { flex: 1; height: 30px; border: 1px solid var(--line); border-radius: 6px; padding: 0 8px; }
+    .summary { padding: 10px 12px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; border-bottom: 1px solid var(--line); background: #fbfcfd; }
+    .summary .item { border: 1px solid var(--line); border-radius: 6px; background: #fff; padding: 7px; }
+    .summary .label { color: var(--muted); font-size: 11px; }
+    .summary .value { margin-top: 2px; font-size: 18px; font-weight: 700; }
     .episode { padding: 10px 12px; border-bottom: 1px solid var(--line); cursor: pointer; }
     .episode:hover { background: #f2f5f7; }
     .episode.active { background: #e7f3f1; border-left: 4px solid var(--accent); padding-left: 8px; }
@@ -101,6 +105,7 @@ HTML = r"""<!doctype html>
       <div class="filters">
         <input id="search" placeholder="搜索 episode / success" oninput="renderEpisodes()">
       </div>
+      <div id="episodeSummary" class="summary"></div>
       <div id="episodes"></div>
     </aside>
     <section>
@@ -182,9 +187,39 @@ async function loadEpisodes() {
   setStatus('读取 episode...');
   episodes = (await api('/api/episodes')).episodes;
   renderEpisodes();
-  setStatus(`共 ${episodes.length} 条`);
+  setStatus(summaryText());
+}
+function summaryText() {
+  const ok = episodes.filter(ep => ep.success === true).length;
+  const bad = episodes.filter(ep => ep.success === false).length;
+  const unknown = episodes.length - ok - bad;
+  const totalDuration = episodes.reduce((sum, ep) => sum + Number(ep.duration_s || 0), 0);
+  const totalSize = episodes.reduce((sum, ep) => sum + Number(ep.size_bytes || 0), 0);
+  const converted = episodes.filter(ep => ep.converted).length;
+  const totalSteps = episodes.reduce((sum, ep) => sum + Number(ep.converted_steps || 0), 0);
+  return `共 ${episodes.length} 条，成功 ${ok}，失败 ${bad}，未知 ${unknown}，raw ${fmt(totalDuration, 1)}s / ${humanBytes(totalSize)}，已转换 ${converted} 条 / ${totalSteps} steps`;
+}
+function renderEpisodeSummary() {
+  const ok = episodes.filter(ep => ep.success === true).length;
+  const bad = episodes.filter(ep => ep.success === false).length;
+  const unknown = episodes.length - ok - bad;
+  const totalDuration = episodes.reduce((sum, ep) => sum + Number(ep.duration_s || 0), 0);
+  const totalSize = episodes.reduce((sum, ep) => sum + Number(ep.size_bytes || 0), 0);
+  const totalImages = episodes.reduce((sum, ep) => sum + Number(ep.image_count || 0), 0);
+  const converted = episodes.filter(ep => ep.converted).length;
+  const totalSteps = episodes.reduce((sum, ep) => sum + Number(ep.converted_steps || 0), 0);
+  document.getElementById('episodeSummary').innerHTML = `
+    <div class="item"><div class="label">总数</div><div class="value">${episodes.length}</div></div>
+    <div class="item"><div class="label">成功</div><div class="value" style="color:var(--ok)">${ok}</div></div>
+    <div class="item"><div class="label">失败</div><div class="value" style="color:${bad ? 'var(--bad)' : 'var(--muted)'}">${bad}</div></div>
+    <div class="item"><div class="label">未知</div><div class="value" style="color:var(--muted)">${unknown}</div></div>
+    <div class="item"><div class="label">Raw时长</div><div class="value">${fmt(totalDuration, 0)}s</div></div>
+    <div class="item"><div class="label">Raw大小</div><div class="value">${humanBytes(totalSize)}</div></div>
+    <div class="item"><div class="label">图像帧</div><div class="value">${totalImages}</div></div>
+    <div class="item"><div class="label">转换/Steps</div><div class="value">${converted}/${totalSteps}</div></div>`;
 }
 function renderEpisodes() {
+  renderEpisodeSummary();
   const q = document.getElementById('search').value.toLowerCase();
   const box = document.getElementById('episodes');
   box.innerHTML = '';
@@ -210,6 +245,7 @@ async function loadDetail(id) {
   current = id;
   renderEpisodes();
   setStatus('读取详情...');
+  resetMediaViewer();
   detail = await api('/api/episode?id=' + encodeURIComponent(id));
   document.getElementById('empty').classList.add('hidden');
   document.getElementById('detail').classList.remove('hidden');
@@ -218,6 +254,19 @@ async function loadDetail(id) {
 }
 function stat(label, value) {
   return `<div class="stat"><div class="label">${label}</div><div class="value">${value}</div></div>`;
+}
+function resetMediaViewer() {
+  if (timer) {
+    clearInterval(timer);
+    timer = null;
+  }
+  document.getElementById('playBtn').textContent = '播放';
+  document.getElementById('imageBox').classList.remove('hidden');
+  document.getElementById('videoBox').classList.add('hidden');
+  const video = document.getElementById('video');
+  video.pause();
+  video.removeAttribute('src');
+  video.load();
 }
 function renderDetail() {
   const ep = detail.episode;
@@ -267,6 +316,7 @@ function renderStep(i) {
   document.getElementById('tab-step').innerHTML = `<pre>${JSON.stringify(row, null, 2)}</pre>`;
 }
 function setupViewer() {
+  resetMediaViewer();
   const slider = document.getElementById('slider');
   if (!detail.frames || !detail.frames.length) {
     document.getElementById('viewerNotice').textContent = '该 episode 还没有转换。点击“转换当前”后可查看图片序列。';
@@ -305,6 +355,8 @@ function togglePlay() {
   }, 1000 / 10);
 }
 function showImages() {
+  const video = document.getElementById('video');
+  video.pause();
   document.getElementById('imageBox').classList.remove('hidden');
   document.getElementById('videoBox').classList.add('hidden');
 }
@@ -313,7 +365,10 @@ function showVideo() {
     setStatus('还没有预览视频，先点击“生成视频”。');
     return;
   }
-  document.getElementById('video').src = '/media?path=' + encodeURIComponent(detail.video_abs);
+  const video = document.getElementById('video');
+  video.pause();
+  video.src = '/media?path=' + encodeURIComponent(detail.video_abs) + '&t=' + Date.now();
+  video.load();
   document.getElementById('imageBox').classList.add('hidden');
   document.getElementById('videoBox').classList.remove('hidden');
 }
@@ -420,6 +475,7 @@ def human_episode_summary(state: BrowserState, bag_dir: Path) -> dict[str, Any]:
     topics = topic_summary(bag_dir)
     size_bytes = sum(path.stat().st_size for path in bag_dir.rglob("*") if path.is_file())
     converted = (state.openvla / episode_id / "data.jsonl").exists()
+    converted_info = converted_summary(state.openvla / episode_id) if converted else None
     success = metadata.get("success")
     if success is None:
         success = ((metadata.get("summary") or {}).get("manifest") or {}).get("success")
@@ -429,6 +485,7 @@ def human_episode_summary(state: BrowserState, bag_dir: Path) -> dict[str, Any]:
         "success": success,
         "valid": (bag_dir / "metadata.yaml").exists(),
         "converted": converted,
+        "converted_steps": int((converted_info or {}).get("steps") or 0),
         "duration_s": duration_s,
         "size_bytes": size_bytes,
         "image_count": int((topics.get("/camera/image_raw") or {}).get("count", 0)),
