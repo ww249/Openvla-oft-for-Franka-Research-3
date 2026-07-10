@@ -42,11 +42,14 @@ FRANKA_DATA_COLLECTION_DEPLOYMENT.md
 FRANKA_DATA_COLLECTION_RUNBOOK.md
 ```
 
-OpenVLA-OFT 数据方案参考：
+模块级说明：
 
 ```text
-OpenVLA-OFT_Franka3_Data_Collection.md
+safe_controls/README.md
+robot_runtime/README.md
 ```
+
+旧的控制总结、ROS2 计划、OpenVLA 数据方案和 Ubuntu 交接文档已经合并到上面两个主文档，根目录只保留当前可执行流程。
 
 ## 仓库结构
 
@@ -63,7 +66,7 @@ scripts/
   一键启动采集和 Web UI 数据浏览工具。
 
 datasets/
-  本地采集数据目录，不提交到 git。
+  数据目录，不提交到 git；当前 datasets/rosbags 是指向移动硬盘 WIN_DATA 的软链接。
 ```
 
 ## 快速启动采集

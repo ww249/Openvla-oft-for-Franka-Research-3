@@ -131,7 +131,6 @@ action 坐标系: Franka base / fr3_link0
 .
 ├── FRANKA_DATA_COLLECTION_RUNBOOK.md          日常采集操作手册
 ├── FRANKA_DATA_COLLECTION_DEPLOYMENT.md       本文，新电脑部署和仓库交接
-├── OpenVLA-OFT_Franka3_Data_Collection.md     OpenVLA-OFT 数据方案参考
 ├── safe_controls/                             C++ / libfranka 真实机械臂控制程序
 │   ├── CMakeLists.txt
 │   ├── config/franka_reset_default_q.txt      reset 默认关节位姿
@@ -148,7 +147,7 @@ action 坐标系: Franka base / fr3_link0
 ├── scripts/
 │   ├── start_franka_collection.sh             一键打开 4 个采集终端
 │   └── franka_data_browser.py                 Web UI 数据浏览、转换、删除、导出
-├── datasets/                                  本地采集数据，不提交
+├── datasets/                                  本地数据入口，不提交；rosbags 可软链接到移动硬盘
 ├── franka/                                    第三方 libfranka 源码/构建，不提交
 ├── build/ install/ log/                       本地构建产物，不提交
 └── ros2_ws/build/ ros2_ws/install/ ros2_ws/log/ ROS2 构建产物，不提交
