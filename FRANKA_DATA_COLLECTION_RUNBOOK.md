@@ -813,10 +813,10 @@ sudo -v
 python3 robot_runtime/franka_keyboard_vla_hybrid.py \
   --remote-checkpoint easy50000 \
   --local-port 18778 \
-  --max-velocity-trans 0.025 \
   --max-delta-trans 0.0045 \
   --temporal-mode temporal_ensemble \
-  --replan-steps 4 \
+  --replan-steps 1 \
+  --camera-warmup-seconds 3.0 \
   --max-steps 120
 ```
 
@@ -836,7 +836,9 @@ VLA 模式：
 
 这条路径不会在按 `v` 时打开夹爪；它会保留当前夹爪状态，把当前相机画面和 proprio 发给服务器策略。
 
-`--temporal-mode temporal_ensemble` 会把多个历史 action chunk 对当前 step 的预测做指数加权平均，减少单个 chunk 下移动作过冲。若要专门验证完整 chunk 后半段是否包含 stop / close / lift / open，可以临时改成：
+`--temporal-mode temporal_ensemble` 会把多个历史 action chunk 对当前 step 的预测做指数加权平均，减少单个 chunk 下移动作过冲。当前 `control_hz=10`、`--replan-steps 1`，所以每 `0.1 s` 重新拍图、读取状态并请求一次模型。`--camera-warmup-seconds 3.0` 会在 VLA 接管后先打开相机预热约 3 秒，避免刚打开时曝光不稳定的画面直接送入模型。若要专门验证完整 chunk 后半段是否包含 stop / close / lift / open，可以临时改成：
+
+夹爪不再使用状态防抖、锁定或连续确认。模型 gripper 输出经过基本正负号映射后直接发给底层执行器：正数打开，负数抓取，0 保持；控制层不会因为之前夹住过而拦截后续打开动作。
 
 ```bash
 --temporal-mode open_loop \
@@ -856,10 +858,10 @@ python3 robot_runtime/franka_vla_interactive.py \
   --remote-checkpoint easy50000 \
   --no-start-remote-server \
   --local-port 18778 \
-  --max-velocity-trans 0.045 \
   --max-delta-trans 0.0045 \
   --temporal-mode temporal_ensemble \
-  --replan-steps 4 \
+  --replan-steps 1 \
+  --camera-warmup-seconds 3.0 \
   --record-root robot_runtime/test_runs/manual_cli
 ```
 
@@ -928,6 +930,117 @@ observations.jsonl   每次请求策略时的图像路径和 proprio
 chunks.jsonl         每次策略返回的 raw/processed 16x7 action chunk
 steps.jsonl          每个执行 step 的 action、velocity、chunk_id
 manifest.json        本次测试参数
+```
+
+### VLA 分阶段诊断采集器
+
+如果只想看“主动退出 VLA 前的预测/预计执行动作”和“再次启用 VLA 后的预测/预计执行动作”有什么区别，直接用断点测试录制器：
+
+```bash
+cd ~/Codes/Franka
+export FRANKA_VLA_SSH_PASSWORD='KCmoUOCHPYdC'
+sudo -v
+
+python3 robot_runtime/franka_vla_breakpoint_recorder.py \
+  --remote-checkpoint easy50000 \
+  --local-port 18778 \
+  --max-delta-trans 0.0045 \
+  --temporal-mode temporal_ensemble \
+  --replan-steps 1 \
+  --camera-warmup-seconds 3.0 \
+  --max-steps 120
+```
+
+操作流程：
+
+```text
+1. 程序启动后进入手动控制模式。
+2. 手动移动到你想测试的位置，按 v 进入 VLA。
+3. 在你想设置断点的位置，按 q 退出 VLA。
+4. 手动调整到下一个关键状态，再按 v 重新进入 VLA。
+5. 可以重复 3/4 多次。
+6. 全部结束后，在手动模式按 q，程序会自动生成断点对比报告。
+```
+
+报告位置类似：
+
+```text
+robot_runtime/test_runs/breakpoint_sessions/YYYYMMDD_HHMMSS/summary.md
+robot_runtime/test_runs/breakpoint_sessions/YYYYMMDD_HHMMSS/reports/breakpoint_*.md
+robot_runtime/test_runs/breakpoint_sessions/YYYYMMDD_HHMMSS/reports/breakpoint_*.html
+```
+
+每段 VLA run 还会保存完整请求/响应记录：
+
+```text
+robot_runtime/test_runs/breakpoint_sessions/YYYYMMDD_HHMMSS/runs/*/policy_calls.jsonl
+```
+
+`policy_calls.jsonl` 每行对应一次模型推理，包含：
+
+```text
+request:
+  camera_frame / policy_frame
+  image_shape / policy_image_shape
+  prompt / unnorm_key / center_crop
+  proprio / ee_xyz / gripper_width
+
+response:
+  raw_chunk
+  processed_chunk
+  chunk_summary
+```
+
+其中 `breakpoint_*.html` 是可视化报告，浏览器打开后会左右并排显示：
+
+```text
+退出 VLA 前：
+  输入图像 policy_frame
+  输入 proprio / ee_xyz / gripper_width
+  模型 raw0 / processed0
+  最后实际执行 action
+  如果不退出，下一步预计执行 action
+
+重新启用 VLA 后：
+  输入图像 policy_frame
+  输入 proprio / ee_xyz / gripper_width
+  第一个模型 raw action
+  第一个 processed action
+  第一实际执行 action
+
+差异：
+  action L1
+  xyz 位移差异
+  gripper 是否从 hold / close / open 变化
+```
+
+打开最新可视化报告示例：
+
+```bash
+latest_session="$(ls -td robot_runtime/test_runs/breakpoint_sessions/* | head -1)"
+xdg-open "$latest_session"/reports/*.html
+```
+
+如果需要手动指定两条历史 run 对比，再用：
+
+```bash
+python3 robot_runtime/franka_vla_breakpoint_compare.py --list
+
+python3 robot_runtime/franka_vla_breakpoint_compare.py \
+  --before 20260714_154543_easy50000 \
+  --after 20260714_154717_easy50000 \
+  --output robot_runtime/test_runs/breakpoint_compare.md
+```
+
+这样可以定位全自动失败和分阶段成功的差异是在：
+
+```text
+视觉状态不同
+proprio / 末端位置不同
+模型 action chunk 不同
+控制层 post-process 后动作不同
+某阶段 close / lift / open 没有触发
+动作持续重复导致过冲
 ```
 
 ## OpenVLA 数据质量检查

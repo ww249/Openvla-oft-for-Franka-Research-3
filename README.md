@@ -154,3 +154,18 @@ ww@ONEWAY:~/Codes/Franka$ cd ~/Codes/Franka
     --local-port 18778 \
     --replan-steps 16 \
     --max-steps 120
+
+
+
+
+能直接跑完ww@ONEWAY:~/Codes/Franka$ sudo -v
+
+  python3 robot_runtime/franka_vla_breakpoint_recorder.py \
+    --remote-checkpoint easy50000 \
+    --local-port 18778 \
+    --max-velocity-trans 0.010 \
+    --max-delta-trans 0.0015 \
+    --temporal-mode temporal_ensemble \
+    --replan-steps 1 \
+    --camera-warmup-seconds 3.0 \
+    --max-steps 300

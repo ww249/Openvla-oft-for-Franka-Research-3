@@ -281,7 +281,7 @@ python3 robot_runtime/openvla_franka_runtime.py \
   --state-jsonl datasets/live/franka_fci_state.jsonl \
   --steps 200 \
   --temporal-mode latest \
-  --replan-steps 4 \
+  --replan-steps 2 \
   --execute \
   --executor-cmd "sudo -n safe_controls/build/policy_cartesian_velocity_stream 192.168.0.110 datasets/live/franka_openvla_state.jsonl 300" \
   --log-jsonl dryrun_logs/openvla_franka_execute.jsonl

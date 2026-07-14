@@ -68,11 +68,21 @@ HARD_80000_CKPT = (
 
 
 class CameraStream:
-    def __init__(self, index: int, width: int, height: int, warmup: int, mock: bool = False) -> None:
+    def __init__(
+        self,
+        index: int,
+        width: int,
+        height: int,
+        warmup: int,
+        *,
+        warmup_seconds: float = 0.0,
+        mock: bool = False,
+    ) -> None:
         self.index = index
         self.width = width
         self.height = height
         self.warmup = warmup
+        self.warmup_seconds = max(0.0, float(warmup_seconds))
         self.mock = mock
         self.cap: cv2.VideoCapture | None = None
 
@@ -84,8 +94,17 @@ class CameraStream:
             raise RuntimeError(f"failed to open /dev/video{self.index}")
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-        for _ in range(max(1, self.warmup)):
+        warmup_start = time.monotonic()
+        frames = 0
+        min_frames = max(1, self.warmup)
+        while frames < min_frames or time.monotonic() - warmup_start < self.warmup_seconds:
             self.cap.read()
+            frames += 1
+        print(
+            f"camera warmup finished: /dev/video{self.index}, frames={frames}, "
+            f"seconds={time.monotonic() - warmup_start:.2f}",
+            flush=True,
+        )
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -396,6 +415,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)
     parser.add_argument("--warmup", type=int, default=10)
+    parser.add_argument("--camera-warmup-seconds", type=float, default=3.0)
     parser.add_argument("--prompt", default=DEFAULT_PROMPT)
     parser.add_argument("--server-url", default=None)
     parser.add_argument("--unnorm-key", default="auto")
@@ -416,18 +436,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--reset-config", type=Path, default=Path("safe_controls/config/franka_reset_default_q.txt"))
     parser.add_argument("--max-steps", type=int, default=240)
     parser.add_argument("--control-hz", type=float, default=10.0)
-    parser.add_argument("--replan-steps", type=int, default=4)
+    parser.add_argument("--replan-steps", type=int, default=2)
     parser.add_argument("--temporal-mode", choices=["latest", "open_loop", "temporal_ensemble"], default="temporal_ensemble")
     parser.add_argument("--ensemble-decay", type=float, default=0.6)
     parser.add_argument("--trans-deadband", type=float, default=0.0005)
     parser.add_argument("--rot-deadband", type=float, default=0.002)
-    parser.add_argument("--gripper-deadband", type=float, default=0.15)
+    parser.add_argument("--gripper-deadband", type=float, default=0.2)
     parser.add_argument("--max-delta-trans", type=float, default=0.0045)
     parser.add_argument("--max-delta-rot", type=float, default=0.050)
     parser.add_argument("--max-velocity-trans", type=float, default=0.045)
     parser.add_argument("--max-velocity-rot", type=float, default=0.40)
-    parser.add_argument("--open-threshold", type=float, default=0.5)
-    parser.add_argument("--close-threshold", type=float, default=-0.5)
+    parser.add_argument("--open-threshold", type=float, default=0.2)
+    parser.add_argument("--close-threshold", type=float, default=-0.2)
+    parser.add_argument("--gripper-open-confirm-steps", type=int, default=0, help=argparse.SUPPRESS)
+    parser.add_argument("--gripper-close-confirm-steps", type=int, default=0, help=argparse.SUPPRESS)
+    parser.add_argument("--gripper-release-lockout-steps", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument("--policy-timeout", type=float, default=30.0)
     parser.add_argument("--policy-request-retries", type=int, default=3)
     parser.add_argument("--policy-retry-delay", type=float, default=0.75)
@@ -574,12 +597,14 @@ def run_vla_task(args: argparse.Namespace) -> str:
     observation_stream = None
     chunk_stream = None
     step_stream = None
+    policy_call_stream = None
     if record_dir is not None:
         frame_dir = record_dir / "frames"
         frame_dir.mkdir(parents=True, exist_ok=True)
         observation_stream = (record_dir / "observations.jsonl").open("a", encoding="utf-8")
         chunk_stream = (record_dir / "chunks.jsonl").open("a", encoding="utf-8")
         step_stream = (record_dir / "steps.jsonl").open("a", encoding="utf-8")
+        policy_call_stream = (record_dir / "policy_calls.jsonl").open("a", encoding="utf-8")
         write_record_manifest(record_dir, args, config)
     print("\nVLA 任务开始。按 q 停止。")
     print(f"log: {args.log_jsonl}")
@@ -592,7 +617,14 @@ def run_vla_task(args: argparse.Namespace) -> str:
     last_step = -1
     last_sent_step = -1
     try:
-        with CameraStream(args.camera, args.width, args.height, args.warmup, mock=args.mock_camera) as camera, args.log_jsonl.open("a", encoding="utf-8") as log_stream, CommandExecutor(executor_cmd, execute=not args.dry_run) as executor:
+        with CameraStream(
+            args.camera,
+            args.width,
+            args.height,
+            args.warmup,
+            warmup_seconds=args.camera_warmup_seconds,
+            mock=args.mock_camera,
+        ) as camera, args.log_jsonl.open("a", encoding="utf-8") as log_stream, CommandExecutor(executor_cmd, execute=not args.dry_run) as executor:
             key_thread.start()
             if not args.dry_run and not args.mock_proprio:
                 wait_for_state(args, timeout=5.0)
@@ -626,7 +658,7 @@ def run_vla_task(args: argparse.Namespace) -> str:
                         current_camera_frame = f"frames/{original_name}"
                         current_policy_frame = f"frames/{policy_name}"
                         save_rgb_jpeg(frame_dir / original_name, image)
-                        save_rgb_jpeg(frame_dir / policy_name, policy_image)
+                        save_rgb_jpeg(frame_dir / policy_name, policy_image, quality=95)
                         obs_row = {
                             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                             "step": step,
@@ -670,6 +702,28 @@ def run_vla_task(args: argparse.Namespace) -> str:
                     processed_chunk = post.process_chunk(raw_chunk)
                     planner.add_chunk(processed_chunk)
                     chunk_summary = summarize_chunk(raw_chunk, processed_chunk)
+                    input_payload = {
+                        "image_source": f"/dev/video{args.camera}",
+                        "camera_frame": current_camera_frame,
+                        "policy_frame": current_policy_frame,
+                        "image_shape": list(image.shape),
+                        "policy_image_shape": list(policy_image.shape),
+                        "image_payload_format": "jpeg_base64",
+                        "image_payload_jpeg_quality": 95,
+                        "prompt": args.prompt,
+                        "instruction": args.prompt,
+                        "unnorm_key": args.unnorm_key,
+                        "center_crop": True,
+                        "proprio": proprio.astype(float).tolist(),
+                        "state": proprio.astype(float).tolist(),
+                        "ee_xyz": proprio[7:10].astype(float).tolist(),
+                        "gripper_width": float(proprio[14]),
+                    }
+                    output_payload = {
+                        "raw_chunk": np.asarray(raw_chunk, dtype=np.float32).astype(float).tolist(),
+                        "processed_chunk": processed_chunk.astype(float).tolist(),
+                        "chunk_summary": chunk_summary,
+                    }
                     if chunk_stream is not None:
                         chunk_row = {
                             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -685,8 +739,25 @@ def run_vla_task(args: argparse.Namespace) -> str:
                             "chunk_summary": chunk_summary,
                             "control_hz": args.control_hz,
                             "replan_steps": args.replan_steps,
+                            "model_input": input_payload,
+                            "model_output": output_payload,
+                            "policy_dt": infer_dt,
                         }
                         write_jsonl_row(chunk_stream, chunk_row)
+                    if policy_call_stream is not None:
+                        policy_call_row = {
+                            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                            "step": step,
+                            "chunk_id": current_chunk_id,
+                            "request": input_payload,
+                            "response": output_payload,
+                            "policy_dt": infer_dt,
+                            "safety": asdict(config),
+                            "temporal_mode": args.temporal_mode,
+                            "ensemble_decay": args.ensemble_decay,
+                            "gripper_control": "direct_sign_command_no_latch",
+                        }
+                        write_jsonl_row(policy_call_stream, policy_call_row)
                     raw_first = np.asarray(raw_chunk, dtype=np.float32)[0]
                     proc_first = processed_chunk[0]
                     print(
@@ -705,7 +776,7 @@ def run_vla_task(args: argparse.Namespace) -> str:
                     step_camera_frame = f"frames/{original_name}"
                     step_policy_frame = f"frames/{policy_name}"
                     save_rgb_jpeg(frame_dir / original_name, image)
-                    save_rgb_jpeg(frame_dir / policy_name, policy_image)
+                    save_rgb_jpeg(frame_dir / policy_name, policy_image, quality=95)
                     current_camera_frame = step_camera_frame
                     current_policy_frame = step_policy_frame
                     if observation_stream is not None:
@@ -726,7 +797,8 @@ def run_vla_task(args: argparse.Namespace) -> str:
                 elif record_dir is not None:
                     proprio = np.zeros(15, dtype=np.float32) if args.mock_proprio else read_proprio(args)
 
-                action = planner.next_action()
+                planned_action = planner.next_action()
+                action = planned_action.copy()
                 velocity_action = post.action_to_velocity(action)
                 try:
                     executor.send_velocity(velocity_action)
@@ -750,9 +822,12 @@ def run_vla_task(args: argparse.Namespace) -> str:
                     "chunk_action_index": current_chunk_step,
                     "camera_frame": step_camera_frame,
                     "policy_frame": step_policy_frame,
+                    "planned_action_delta": planned_action.astype(float).tolist(),
                     "action_delta": action.astype(float).tolist(),
                     "velocity_command": velocity_action.astype(float).tolist(),
                     "gripper_command": gripper_label(float(action[6])),
+                    "planned_gripper_command": gripper_label(float(planned_action[6])),
+                    "gripper_control": "direct_sign_command_no_latch",
                     "chunk_summary": chunk_summary,
                     "proprio": None if proprio is None else proprio.astype(float).tolist(),
                     "safety": asdict(config),
@@ -765,7 +840,9 @@ def run_vla_task(args: argparse.Namespace) -> str:
                 print(
                     f"{step:04d} dx={action[0]:+.4f} dy={action[1]:+.4f} dz={action[2]:+.4f} "
                     f"rx={action[3]:+.4f} ry={action[4]:+.4f} rz={action[5]:+.4f} "
-                    f"gripper={gripper_label(float(action[6]))} | {motion_note}",
+                    f"gripper={gripper_label(float(action[6]))}"
+                    f" (direct from model/postprocess)"
+                    f" | {motion_note}",
                     flush=True,
                 )
                 elapsed = time.monotonic() - loop_start
@@ -797,6 +874,8 @@ def run_vla_task(args: argparse.Namespace) -> str:
             chunk_stream.close()
         if step_stream is not None:
             step_stream.close()
+        if policy_call_stream is not None:
+            policy_call_stream.close()
     stop_event.set()
     print(f"VLA 任务已停止，原因: {completion_reason}")
     return completion_reason
@@ -834,10 +913,22 @@ def write_record_manifest(record_dir: Path, args: argparse.Namespace, config: Sa
             "max_velocity_trans": args.max_velocity_trans,
             "record_every_step": args.record_every_step,
         },
+        "camera_runtime": {
+            "width": args.width,
+            "height": args.height,
+            "warmup_frames": args.warmup,
+            "warmup_seconds": args.camera_warmup_seconds,
+            "policy_resize": [224, 224],
+            "policy_center_crop": True,
+            "policy_payload_format": "jpeg_base64",
+            "policy_payload_jpeg_quality": 95,
+        },
+        "gripper_control": "direct_sign_command_no_latch",
         "safety": asdict(config),
         "files": {
             "observations": "observations.jsonl",
             "chunks": "chunks.jsonl",
+            "policy_calls": "policy_calls.jsonl",
             "steps": "steps.jsonl",
             "end_status": "end_status.json",
             "frames": "frames/",
@@ -881,9 +972,9 @@ def write_jsonl_row(stream, row: dict[str, Any]) -> None:
         pass
 
 
-def save_rgb_jpeg(path: Path, image_rgb: np.ndarray) -> None:
+def save_rgb_jpeg(path: Path, image_rgb: np.ndarray, *, quality: int = 92) -> None:
     bgr = cv2.cvtColor(np.asarray(image_rgb, dtype=np.uint8), cv2.COLOR_RGB2BGR)
-    ok = cv2.imwrite(str(path), bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    ok = cv2.imwrite(str(path), bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
     if not ok:
         raise RuntimeError(f"failed to write image: {path}")
 

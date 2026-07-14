@@ -37,13 +37,13 @@ class SafetyConfig:
     expected_chunk: int = 16
     trans_deadband: float = 0.0005
     rot_deadband: float = 0.002
-    gripper_deadband: float = 0.15
+    gripper_deadband: float = 0.2
     max_delta_trans: float = 0.012
     max_delta_rot: float = 0.06
     max_velocity_trans: float = 0.12
     max_velocity_rot: float = 0.45
-    open_threshold: float = 0.5
-    close_threshold: float = -0.5
+    open_threshold: float = 0.2
+    close_threshold: float = -0.2
 
 
 class OpenVlaPolicyClient:
@@ -156,11 +156,11 @@ class ActionPostProcessor:
         return array
 
     def discretize_gripper(self, value: float) -> float:
-        if abs(value) < self.config.gripper_deadband:
+        if abs(value) <= self.config.gripper_deadband:
             return 0.0
-        if value >= self.config.open_threshold:
+        if value > self.config.open_threshold:
             return 1.0
-        if value <= self.config.close_threshold:
+        if value < self.config.close_threshold:
             return -1.0
         return 0.0
 
@@ -237,6 +237,81 @@ class ActionChunkPlanner:
         return action
 
 
+class GripperDebounceFilter:
+    """Filter isolated gripper open/close predictions before robot execution."""
+
+    def __init__(
+        self,
+        *,
+        open_confirm_steps: int = 8,
+        close_confirm_steps: int = 1,
+        release_lockout_steps: int = 50,
+    ) -> None:
+        self.open_confirm_steps = max(1, int(open_confirm_steps))
+        self.close_confirm_steps = max(1, int(close_confirm_steps))
+        self.release_lockout_steps = max(0, int(release_lockout_steps))
+        self.release_lockout_remaining = 0
+        self.open_count = 0
+        self.close_count = 0
+        self.latched_closed = False
+        self.last_note = "init"
+
+    def filter(self, command: float) -> float:
+        if self.release_lockout_remaining > 0:
+            self.release_lockout_remaining -= 1
+        if command < 0.0:
+            if self.latched_closed:
+                self.open_count = 0
+                self.close_count = 0
+                self.last_note = "close suppressed; already holding"
+                return 0.0
+            self.close_count += 1
+            self.open_count = 0
+            if self.close_count >= self.close_confirm_steps:
+                self.latched_closed = True
+                self.release_lockout_remaining = self.release_lockout_steps
+                self.last_note = f"close accepted ({self.close_count}/{self.close_confirm_steps})"
+                return -1.0
+            self.last_note = f"close debounced ({self.close_count}/{self.close_confirm_steps})"
+            return 0.0
+        if command > 0.0:
+            self.close_count = 0
+            if self.latched_closed and self.release_lockout_remaining > 0:
+                self.open_count = 0
+                self.last_note = (
+                    f"open suppressed by release lockout "
+                    f"({self.release_lockout_remaining}/{self.release_lockout_steps})"
+                )
+                return 0.0
+            self.open_count += 1
+            if self.latched_closed and self.open_count < self.open_confirm_steps:
+                self.last_note = f"open suppressed while holding ({self.open_count}/{self.open_confirm_steps})"
+                return 0.0
+            self.latched_closed = False
+            self.release_lockout_remaining = 0
+            self.last_note = f"open accepted ({self.open_count}/{self.open_confirm_steps})"
+            return 1.0
+        self.open_count = 0
+        self.close_count = 0
+        if self.latched_closed and self.release_lockout_remaining > 0:
+            self.last_note = f"hold locked ({self.release_lockout_remaining}/{self.release_lockout_steps})"
+        else:
+            self.last_note = "hold"
+        return 0.0
+
+    def state(self) -> dict[str, Any]:
+        return {
+            "open_count": self.open_count,
+            "close_count": self.close_count,
+            "latched_closed": self.latched_closed,
+            "release_lockout_remaining": self.release_lockout_remaining,
+            "release_lockout_steps": self.release_lockout_steps,
+            "note": self.last_note,
+            "open_confirm_steps": self.open_confirm_steps,
+            "close_confirm_steps": self.close_confirm_steps,
+        }
+
+
 class CommandExecutor:
     def __init__(self, command: str | None, *, execute: bool) -> None:
         self.command = command
@@ -307,13 +382,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ensemble-decay", type=float, default=0.6)
     parser.add_argument("--trans-deadband", type=float, default=0.0005)
     parser.add_argument("--rot-deadband", type=float, default=0.002)
-    parser.add_argument("--gripper-deadband", type=float, default=0.15)
+    parser.add_argument("--gripper-deadband", type=float, default=0.2)
     parser.add_argument("--max-delta-trans", type=float, default=0.012)
     parser.add_argument("--max-delta-rot", type=float, default=0.06)
     parser.add_argument("--max-velocity-trans", type=float, default=0.12)
     parser.add_argument("--max-velocity-rot", type=float, default=0.45)
-    parser.add_argument("--open-threshold", type=float, default=0.5)
-    parser.add_argument("--close-threshold", type=float, default=-0.5)
+    parser.add_argument("--open-threshold", type=float, default=0.2)
+    parser.add_argument("--close-threshold", type=float, default=-0.2)
+    parser.add_argument("--gripper-open-confirm-steps", type=int, default=0, help=argparse.SUPPRESS)
+    parser.add_argument("--gripper-close-confirm-steps", type=int, default=0, help=argparse.SUPPRESS)
+    parser.add_argument("--gripper-release-lockout-steps", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument("--policy-timeout", type=float, default=30.0)
     parser.add_argument("--log-jsonl", type=Path, default=Path("dryrun_logs/openvla_franka_runtime.jsonl"))
     parser.add_argument("--execute", action="store_true")
@@ -385,7 +463,8 @@ def main() -> None:
                 proprio = None
                 chunk_summary = None
 
-            action = planner.next_action()
+            planned_action = planner.next_action()
+            action = planned_action.copy()
             velocity_action = post.action_to_velocity(action)
             executor.send_velocity(velocity_action)
             log_row = {
@@ -393,9 +472,12 @@ def main() -> None:
                 "step": step,
                 "execute": bool(args.execute),
                 "temporal_mode": args.temporal_mode,
+                "planned_action_delta": planned_action.astype(float).tolist(),
                 "action_delta": action.astype(float).tolist(),
                 "velocity_command": velocity_action.astype(float).tolist(),
                 "gripper_command": gripper_label(float(action[6])),
+                "planned_gripper_command": gripper_label(float(planned_action[6])),
+                "gripper_control": "direct_sign_command_no_latch",
                 "chunk_summary": chunk_summary,
                 "proprio": None if proprio is None else proprio.astype(float).tolist(),
                 "safety": asdict(config),
@@ -404,7 +486,8 @@ def main() -> None:
             log_stream.flush()
             print(
                 f"step {step:04d}: delta={np.round(action[:6], 5).tolist()} "
-                f"gripper={gripper_label(float(action[6]))}"
+                f"gripper={gripper_label(float(action[6]))} "
+                f"(direct from model/postprocess)"
             )
             elapsed = time.monotonic() - loop_start
             if elapsed < period:

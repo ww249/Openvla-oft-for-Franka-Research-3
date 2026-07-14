@@ -38,11 +38,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ssh-tunnel", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--ssh-connect-retries", type=int, default=5)
     parser.add_argument("--max-steps", type=int, default=120)
-    parser.add_argument("--max-velocity-trans", type=float, default=0.025)
+    parser.add_argument("--max-velocity-trans", type=float, default=None)
     parser.add_argument("--max-delta-trans", type=float, default=0.0045)
-    parser.add_argument("--replan-steps", type=int, default=4)
+    parser.add_argument("--replan-steps", type=int, default=2)
+    parser.add_argument("--camera-warmup-seconds", type=float, default=3.0)
     parser.add_argument("--temporal-mode", choices=["latest", "open_loop", "temporal_ensemble"], default="temporal_ensemble")
     parser.add_argument("--ensemble-decay", type=float, default=0.6)
+    parser.add_argument("--gripper-open-confirm-steps", type=int, default=0, help=argparse.SUPPRESS)
+    parser.add_argument("--gripper-close-confirm-steps", type=int, default=0, help=argparse.SUPPRESS)
+    parser.add_argument("--gripper-release-lockout-steps", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument("--restart-remote-server", action="store_true")
     parser.add_argument("--start-remote-server", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--skip-sudo-v", action="store_true")
@@ -108,12 +112,12 @@ def run_vla(args: argparse.Namespace) -> int:
         "--auto-start",
         "--max-steps",
         str(args.max_steps),
-        "--max-velocity-trans",
-        f"{args.max_velocity_trans:g}",
         "--max-delta-trans",
         f"{args.max_delta_trans:g}",
         "--replan-steps",
         str(args.replan_steps),
+        "--camera-warmup-seconds",
+        f"{args.camera_warmup_seconds:g}",
         "--temporal-mode",
         args.temporal_mode,
         "--ensemble-decay",
@@ -124,6 +128,8 @@ def run_vla(args: argparse.Namespace) -> int:
         "--record-root",
         str(args.vla_record_root),
     ]
+    if args.max_velocity_trans is not None:
+        cmd.extend(["--max-velocity-trans", f"{args.max_velocity_trans:g}"])
     if not args.start_remote_server:
         cmd.append("--no-start-remote-server")
     if args.server_url is not None:
