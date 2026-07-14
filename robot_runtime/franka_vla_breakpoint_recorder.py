@@ -23,11 +23,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--local-port", type=int, default=18778)
     parser.add_argument("--max-velocity-trans", type=float, default=None)
     parser.add_argument("--max-delta-trans", type=float, default=0.0045)
+    parser.add_argument("--action-scale", type=float, default=1.0)
     parser.add_argument("--temporal-mode", choices=["latest", "open_loop", "temporal_ensemble"], default="temporal_ensemble")
     parser.add_argument("--replan-steps", type=int, default=2)
     parser.add_argument("--camera-warmup-seconds", type=float, default=3.0)
+    parser.add_argument("--executor-max-runtime", type=float, default=1200.0)
     parser.add_argument("--max-steps", type=int, default=120)
     parser.add_argument("--ensemble-decay", type=float, default=0.6)
+    parser.add_argument("--record-every-step", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--gripper-open-confirm-steps", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument("--gripper-close-confirm-steps", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument("--gripper-release-lockout-steps", type=int, default=0, help=argparse.SUPPRESS)
@@ -57,12 +60,16 @@ def run_hybrid(args: argparse.Namespace, session_dir: Path) -> int:
         str(args.local_port),
         "--max-delta-trans",
         f"{args.max_delta_trans:g}",
+        "--action-scale",
+        f"{args.action_scale:g}",
         "--temporal-mode",
         args.temporal_mode,
         "--replan-steps",
         str(args.replan_steps),
         "--camera-warmup-seconds",
         f"{args.camera_warmup_seconds:g}",
+        "--executor-max-runtime",
+        f"{args.executor_max_runtime:g}",
         "--max-steps",
         str(args.max_steps),
         "--ensemble-decay",
@@ -72,6 +79,10 @@ def run_hybrid(args: argparse.Namespace, session_dir: Path) -> int:
         "--state-jsonl",
         str(session_dir / "franka_hybrid_state.jsonl"),
     ]
+    if args.record_every_step:
+        cmd.append("--record-every-step")
+    else:
+        cmd.append("--no-record-every-step")
     if args.max_velocity_trans is not None:
         cmd.extend(["--max-velocity-trans", f"{args.max_velocity_trans:g}"])
     if args.skip_sudo_v:

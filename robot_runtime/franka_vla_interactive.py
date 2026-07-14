@@ -443,6 +443,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--rot-deadband", type=float, default=0.002)
     parser.add_argument("--gripper-deadband", type=float, default=0.2)
     parser.add_argument("--max-delta-trans", type=float, default=0.0045)
+    parser.add_argument(
+        "--action-scale",
+        type=float,
+        default=1.0,
+        help="Scale dx/dy/dz after policy post-processing and before execution.",
+    )
     parser.add_argument("--max-delta-rot", type=float, default=0.050)
     parser.add_argument("--max-velocity-trans", type=float, default=0.045)
     parser.add_argument("--max-velocity-rot", type=float, default=0.40)
@@ -454,7 +460,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--policy-timeout", type=float, default=30.0)
     parser.add_argument("--policy-request-retries", type=int, default=3)
     parser.add_argument("--policy-retry-delay", type=float, default=0.75)
-    parser.add_argument("--executor-max-runtime", type=float, default=300.0)
+    parser.add_argument("--executor-max-runtime", type=float, default=1200.0)
     parser.add_argument("--mock-policy", action="store_true")
     parser.add_argument("--mock-camera", action="store_true")
     parser.add_argument("--mock-proprio", action="store_true")
@@ -598,6 +604,9 @@ def run_vla_task(args: argparse.Namespace) -> str:
     chunk_stream = None
     step_stream = None
     policy_call_stream = None
+    gripper_event_stream = None
+    latency_stream = None
+    latency_stats: dict[str, list[float]] = {}
     if record_dir is not None:
         frame_dir = record_dir / "frames"
         frame_dir.mkdir(parents=True, exist_ok=True)
@@ -605,6 +614,8 @@ def run_vla_task(args: argparse.Namespace) -> str:
         chunk_stream = (record_dir / "chunks.jsonl").open("a", encoding="utf-8")
         step_stream = (record_dir / "steps.jsonl").open("a", encoding="utf-8")
         policy_call_stream = (record_dir / "policy_calls.jsonl").open("a", encoding="utf-8")
+        gripper_event_stream = (record_dir / "gripper_events.jsonl").open("a", encoding="utf-8")
+        latency_stream = (record_dir / "latency.jsonl").open("a", encoding="utf-8")
         write_record_manifest(record_dir, args, config)
     print("\nVLA 任务开始。按 q 停止。")
     print(f"log: {args.log_jsonl}")
@@ -633,6 +644,10 @@ def run_vla_task(args: argparse.Namespace) -> str:
             current_chunk_step = 0
             current_camera_frame = None
             current_policy_frame = None
+            current_model_input = None
+            current_model_output = None
+            current_processed_chunk = None
+            last_gripper_command = None
             for step in range(args.max_steps):
                 last_step = step
                 if stop_event.is_set():
@@ -643,16 +658,45 @@ def run_vla_task(args: argparse.Namespace) -> str:
                 chunk_summary = None
                 step_camera_frame = current_camera_frame
                 step_policy_frame = current_policy_frame
-                if planner.needs_replan():
+                need_replan = planner.needs_replan()
+                latency = {
+                    "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                    "step": step,
+                    "chunk_id": current_chunk_id,
+                    "chunk_action_index": current_chunk_step,
+                    "is_replan": need_replan,
+                    "camera_read_dt": 0.0,
+                    "policy_image_dt": 0.0,
+                    "proprio_dt": 0.0,
+                    "policy_dt": 0.0,
+                    "postprocess_dt": 0.0,
+                    "record_io_dt": 0.0,
+                    "planner_next_dt": 0.0,
+                    "execute_send_dt": 0.0,
+                    "sleep_dt": 0.0,
+                    "loop_before_sleep_dt": 0.0,
+                    "loop_total_dt": 0.0,
+                    "period_overrun_dt": 0.0,
+                }
+                if need_replan:
                     current_chunk_id += 1
                     current_chunk_step = 0
+                    latency["chunk_id"] = current_chunk_id
+                    latency["chunk_action_index"] = current_chunk_step
                     print(f"{step:04d} 读取相机/状态，准备请求策略...", flush=True)
                     observe_start = time.monotonic()
+                    camera_start = time.monotonic()
                     image = camera.read_rgb()
+                    latency["camera_read_dt"] = time.monotonic() - camera_start
+                    policy_image_start = time.monotonic()
                     policy_image = prepare_policy_image_rgb(image)
+                    latency["policy_image_dt"] = time.monotonic() - policy_image_start
+                    proprio_start = time.monotonic()
                     proprio = np.zeros(15, dtype=np.float32) if args.mock_proprio else read_proprio(args)
+                    latency["proprio_dt"] = time.monotonic() - proprio_start
                     policy_image_shape = tuple(policy_image.shape) if not args.mock_policy else tuple(image.shape)
                     if frame_dir is not None and observation_stream is not None:
+                        record_start = time.monotonic()
                         original_name = f"step_{step:04d}_camera.jpg"
                         policy_name = f"step_{step:04d}_policy.jpg"
                         current_camera_frame = f"frames/{original_name}"
@@ -672,6 +716,7 @@ def run_vla_task(args: argparse.Namespace) -> str:
                             "gripper_width": float(proprio[14]),
                         }
                         write_jsonl_row(observation_stream, obs_row)
+                        latency["record_io_dt"] += time.monotonic() - record_start
                     print(
                         f"{step:04d} observation ready: image={tuple(image.shape)} "
                         f"policy_image={policy_image_shape} "
@@ -699,9 +744,13 @@ def run_vla_task(args: argparse.Namespace) -> str:
                             time.sleep(0.05)
                         break
                     infer_dt = time.monotonic() - infer_start
+                    latency["policy_dt"] = infer_dt
+                    postprocess_start = time.monotonic()
                     processed_chunk = post.process_chunk(raw_chunk)
                     planner.add_chunk(processed_chunk)
                     chunk_summary = summarize_chunk(raw_chunk, processed_chunk)
+                    latency["postprocess_dt"] = time.monotonic() - postprocess_start
+                    current_processed_chunk = processed_chunk
                     input_payload = {
                         "image_source": f"/dev/video{args.camera}",
                         "camera_frame": current_camera_frame,
@@ -724,7 +773,10 @@ def run_vla_task(args: argparse.Namespace) -> str:
                         "processed_chunk": processed_chunk.astype(float).tolist(),
                         "chunk_summary": chunk_summary,
                     }
+                    current_model_input = input_payload
+                    current_model_output = output_payload
                     if chunk_stream is not None:
+                        record_start = time.monotonic()
                         chunk_row = {
                             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                             "chunk_id": current_chunk_id,
@@ -744,7 +796,9 @@ def run_vla_task(args: argparse.Namespace) -> str:
                             "policy_dt": infer_dt,
                         }
                         write_jsonl_row(chunk_stream, chunk_row)
+                        latency["record_io_dt"] += time.monotonic() - record_start
                     if policy_call_stream is not None:
+                        record_start = time.monotonic()
                         policy_call_row = {
                             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                             "step": step,
@@ -755,9 +809,11 @@ def run_vla_task(args: argparse.Namespace) -> str:
                             "safety": asdict(config),
                             "temporal_mode": args.temporal_mode,
                             "ensemble_decay": args.ensemble_decay,
+                            "action_scale": args.action_scale,
                             "gripper_control": "direct_sign_command_no_latch",
                         }
                         write_jsonl_row(policy_call_stream, policy_call_row)
+                        latency["record_io_dt"] += time.monotonic() - record_start
                     raw_first = np.asarray(raw_chunk, dtype=np.float32)[0]
                     proc_first = processed_chunk[0]
                     print(
@@ -768,9 +824,16 @@ def run_vla_task(args: argparse.Namespace) -> str:
                     step_camera_frame = current_camera_frame
                     step_policy_frame = current_policy_frame
                 elif record_dir is not None and args.record_every_step:
+                    camera_start = time.monotonic()
                     image = camera.read_rgb()
+                    latency["camera_read_dt"] = time.monotonic() - camera_start
+                    policy_image_start = time.monotonic()
                     policy_image = prepare_policy_image_rgb(image)
+                    latency["policy_image_dt"] = time.monotonic() - policy_image_start
+                    proprio_start = time.monotonic()
                     proprio = np.zeros(15, dtype=np.float32) if args.mock_proprio else read_proprio(args)
+                    latency["proprio_dt"] = time.monotonic() - proprio_start
+                    record_start = time.monotonic()
                     original_name = f"step_{step:04d}_camera.jpg"
                     policy_name = f"step_{step:04d}_policy.jpg"
                     step_camera_frame = f"frames/{original_name}"
@@ -794,14 +857,22 @@ def run_vla_task(args: argparse.Namespace) -> str:
                             "record_only": True,
                         }
                         write_jsonl_row(observation_stream, obs_row)
+                    latency["record_io_dt"] += time.monotonic() - record_start
                 elif record_dir is not None:
+                    proprio_start = time.monotonic()
                     proprio = np.zeros(15, dtype=np.float32) if args.mock_proprio else read_proprio(args)
+                    latency["proprio_dt"] = time.monotonic() - proprio_start
 
+                planner_start = time.monotonic()
                 planned_action = planner.next_action()
+                latency["planner_next_dt"] = time.monotonic() - planner_start
                 action = planned_action.copy()
+                action[:3] *= float(args.action_scale)
                 velocity_action = post.action_to_velocity(action)
                 try:
+                    execute_start = time.monotonic()
                     executor.send_velocity(velocity_action)
+                    latency["execute_send_dt"] = time.monotonic() - execute_start
                     last_sent_step = step
                 except Exception as exc:
                     completion_reason = "executor_error"
@@ -824,6 +895,7 @@ def run_vla_task(args: argparse.Namespace) -> str:
                     "policy_frame": step_policy_frame,
                     "planned_action_delta": planned_action.astype(float).tolist(),
                     "action_delta": action.astype(float).tolist(),
+                    "action_scale": float(args.action_scale),
                     "velocity_command": velocity_action.astype(float).tolist(),
                     "gripper_command": gripper_label(float(action[6])),
                     "planned_gripper_command": gripper_label(float(planned_action[6])),
@@ -831,23 +903,64 @@ def run_vla_task(args: argparse.Namespace) -> str:
                     "chunk_summary": chunk_summary,
                     "proprio": None if proprio is None else proprio.astype(float).tolist(),
                     "safety": asdict(config),
+                    "latency": latency,
                 }
                 write_jsonl_row(log_stream, row)
                 if step_stream is not None:
                     write_jsonl_row(step_stream, row)
+                current_gripper_command = row["gripper_command"]
+                transition = (
+                    last_gripper_command is not None
+                    and current_gripper_command != last_gripper_command
+                )
+                if gripper_event_stream is not None and (
+                    current_gripper_command == "close" or transition
+                ):
+                    event_row = {
+                        "timestamp_utc": row["timestamp_utc"],
+                        "event": "close_command" if current_gripper_command == "close" else "gripper_transition",
+                        "step": step,
+                        "chunk_id": current_chunk_id,
+                        "chunk_action_index": current_chunk_step,
+                        "previous_gripper_command": last_gripper_command,
+                        "gripper_command": current_gripper_command,
+                        "planned_gripper_command": row["planned_gripper_command"],
+                        "planned_action_delta": planned_action.astype(float).tolist(),
+                        "action_delta": action.astype(float).tolist(),
+                        "velocity_command": velocity_action.astype(float).tolist(),
+                        "action_scale": float(args.action_scale),
+                        "camera_frame": step_camera_frame,
+                        "policy_frame": step_policy_frame,
+                        "proprio": None if proprio is None else proprio.astype(float).tolist(),
+                        "ee_xyz": None if proprio is None else proprio[7:10].astype(float).tolist(),
+                        "gripper_width": None if proprio is None else float(proprio[14]),
+                        "model_input": current_model_input,
+                        "model_output": current_model_output,
+                        "safety": asdict(config),
+                        "note": "Recorded because gripper command is close or changed state.",
+                    }
+                    write_jsonl_row(gripper_event_stream, event_row)
+                last_gripper_command = current_gripper_command
                 executed_steps += 1
                 current_chunk_step += 1
                 print(
                     f"{step:04d} dx={action[0]:+.4f} dy={action[1]:+.4f} dz={action[2]:+.4f} "
                     f"rx={action[3]:+.4f} ry={action[4]:+.4f} rz={action[5]:+.4f} "
                     f"gripper={gripper_label(float(action[6]))}"
-                    f" (direct from model/postprocess)"
+                    f" (scale={float(args.action_scale):g}, planned_xyz={np.round(planned_action[:3], 4).tolist()})"
                     f" | {motion_note}",
                     flush=True,
                 )
                 elapsed = time.monotonic() - loop_start
+                latency["loop_before_sleep_dt"] = elapsed
                 if elapsed < period:
-                    time.sleep(period - elapsed)
+                    latency["sleep_dt"] = period - elapsed
+                    time.sleep(latency["sleep_dt"])
+                latency["loop_total_dt"] = time.monotonic() - loop_start
+                latency["period_overrun_dt"] = max(0.0, latency["loop_before_sleep_dt"] - period)
+                update_latency_stats(latency_stats, latency)
+                if latency_stream is not None:
+                    write_jsonl_row(latency_stream, latency)
             stop = np.zeros(7, dtype=np.float32)
             for _ in range(3):
                 try:
@@ -867,6 +980,7 @@ def run_vla_task(args: argparse.Namespace) -> str:
                 executed_steps=executed_steps,
                 last_step=last_step,
                 last_sent_step=last_sent_step,
+                latency_summary=summarize_latency_stats(latency_stats),
             )
         if observation_stream is not None:
             observation_stream.close()
@@ -876,6 +990,10 @@ def run_vla_task(args: argparse.Namespace) -> str:
             step_stream.close()
         if policy_call_stream is not None:
             policy_call_stream.close()
+        if gripper_event_stream is not None:
+            gripper_event_stream.close()
+        if latency_stream is not None:
+            latency_stream.close()
     stop_event.set()
     print(f"VLA 任务已停止，原因: {completion_reason}")
     return completion_reason
@@ -911,6 +1029,8 @@ def write_record_manifest(record_dir: Path, args: argparse.Namespace, config: Sa
             "max_steps": args.max_steps,
             "max_delta_trans": args.max_delta_trans,
             "max_velocity_trans": args.max_velocity_trans,
+            "action_scale": args.action_scale,
+            "executor_max_runtime": args.executor_max_runtime,
             "record_every_step": args.record_every_step,
         },
         "camera_runtime": {
@@ -929,6 +1049,8 @@ def write_record_manifest(record_dir: Path, args: argparse.Namespace, config: Sa
             "observations": "observations.jsonl",
             "chunks": "chunks.jsonl",
             "policy_calls": "policy_calls.jsonl",
+            "gripper_events": "gripper_events.jsonl",
+            "latency": "latency.jsonl",
             "steps": "steps.jsonl",
             "end_status": "end_status.json",
             "frames": "frames/",
@@ -948,6 +1070,7 @@ def write_record_end_status(
     executed_steps: int,
     last_step: int,
     last_sent_step: int,
+    latency_summary: dict[str, Any] | None = None,
 ) -> None:
     status = {
         "ended_utc": datetime.now(timezone.utc).isoformat(),
@@ -956,6 +1079,7 @@ def write_record_end_status(
         "executed_steps": executed_steps,
         "last_step": last_step,
         "last_sent_step": last_sent_step,
+        "latency_summary": latency_summary or {},
     }
     (record_dir / "end_status.json").write_text(
         json.dumps(status, indent=2, ensure_ascii=False) + "\n",
@@ -1027,6 +1151,32 @@ def format_action(action: np.ndarray) -> str:
         f"rx={values[3]:+.4f},ry={values[4]:+.4f},rz={values[5]:+.4f},g={values[6]:+.3f}"
         "]"
     )
+
+
+def update_latency_stats(stats: dict[str, list[float]], row: dict[str, Any]) -> None:
+    for key, value in row.items():
+        if not key.endswith("_dt"):
+            continue
+        try:
+            stats.setdefault(key, []).append(float(value))
+        except (TypeError, ValueError):
+            continue
+
+
+def summarize_latency_stats(stats: dict[str, list[float]]) -> dict[str, dict[str, float]]:
+    summary: dict[str, dict[str, float]] = {}
+    for key, values in stats.items():
+        if not values:
+            continue
+        array = np.asarray(values, dtype=np.float64)
+        summary[key] = {
+            "count": int(array.size),
+            "mean": float(np.mean(array)),
+            "p50": float(np.percentile(array, 50)),
+            "p95": float(np.percentile(array, 95)),
+            "max": float(np.max(array)),
+        }
+    return summary
 
 
 def effective_unnorm_key(args: argparse.Namespace) -> str:

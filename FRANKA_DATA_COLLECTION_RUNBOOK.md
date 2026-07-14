@@ -814,9 +814,11 @@ python3 robot_runtime/franka_keyboard_vla_hybrid.py \
   --remote-checkpoint easy50000 \
   --local-port 18778 \
   --max-delta-trans 0.0045 \
+  --action-scale 1.0 \
   --temporal-mode temporal_ensemble \
   --replan-steps 1 \
   --camera-warmup-seconds 3.0 \
+  --executor-max-runtime 1200 \
   --max-steps 120
 ```
 
@@ -859,9 +861,11 @@ python3 robot_runtime/franka_vla_interactive.py \
   --no-start-remote-server \
   --local-port 18778 \
   --max-delta-trans 0.0045 \
+  --action-scale 1.0 \
   --temporal-mode temporal_ensemble \
   --replan-steps 1 \
   --camera-warmup-seconds 3.0 \
+  --executor-max-runtime 1200 \
   --record-root robot_runtime/test_runs/manual_cli
 ```
 
@@ -929,6 +933,7 @@ frames/              原始相机图和发给策略的 224x224 图
 observations.jsonl   每次请求策略时的图像路径和 proprio
 chunks.jsonl         每次策略返回的 raw/processed 16x7 action chunk
 steps.jsonl          每个执行 step 的 action、velocity、chunk_id
+gripper_events.jsonl 夹爪 close 或 open/hold/close 状态变化时的完整模型输入输出和机器人状态
 manifest.json        本次测试参数
 ```
 
@@ -945,9 +950,11 @@ python3 robot_runtime/franka_vla_breakpoint_recorder.py \
   --remote-checkpoint easy50000 \
   --local-port 18778 \
   --max-delta-trans 0.0045 \
+  --action-scale 1.0 \
   --temporal-mode temporal_ensemble \
   --replan-steps 1 \
   --camera-warmup-seconds 3.0 \
+  --executor-max-runtime 1200 \
   --max-steps 120
 ```
 
@@ -974,6 +981,8 @@ robot_runtime/test_runs/breakpoint_sessions/YYYYMMDD_HHMMSS/reports/breakpoint_*
 
 ```text
 robot_runtime/test_runs/breakpoint_sessions/YYYYMMDD_HHMMSS/runs/*/policy_calls.jsonl
+robot_runtime/test_runs/breakpoint_sessions/YYYYMMDD_HHMMSS/runs/*/gripper_events.jsonl
+robot_runtime/test_runs/breakpoint_sessions/YYYYMMDD_HHMMSS/runs/*/latency.jsonl
 ```
 
 `policy_calls.jsonl` 每行对应一次模型推理，包含：
@@ -990,6 +999,41 @@ response:
   processed_chunk
   chunk_summary
 ```
+
+`gripper_events.jsonl` 专门用于排查夹爪抖动。每当执行命令为 `close`，或夹爪命令在 `hold/open/close` 之间发生切换时，会记录一行，包含：
+
+```text
+event
+previous_gripper_command
+gripper_command
+planned_action_delta
+action_delta
+velocity_command
+proprio / ee_xyz / gripper_width
+model_input
+model_output
+camera_frame / policy_frame
+```
+
+`latency.jsonl` 每个控制 step 一行，记录：
+
+```text
+camera_read_dt
+policy_image_dt
+proprio_dt
+policy_dt
+postprocess_dt
+record_io_dt
+planner_next_dt
+execute_send_dt
+loop_before_sleep_dt
+loop_total_dt
+period_overrun_dt
+```
+
+`end_status.json` 里还会保存 `latency_summary`，包括每个环节的 mean / p50 / p95 / max。
+
+当前只使用统一速度比例 `--action-scale`。不再根据下移、释放前等阶段自动切换速度。
 
 其中 `breakpoint_*.html` 是可视化报告，浏览器打开后会左右并排显示：
 
@@ -1042,6 +1086,15 @@ proprio / 末端位置不同
 某阶段 close / lift / open 没有触发
 动作持续重复导致过冲
 ```
+
+如果 VLA 退出后看到 `communication_constraints_violation` 或 `robot_mode: Reflex`，先恢复错误状态：
+
+```bash
+cd ~/Codes/Franka
+sudo safe_controls/build/recover_errors 192.168.0.110
+```
+
+新版本的 VLA policy 控制器在 libfranka control error 后会自动尝试 recovery；hybrid 重新进入手动模式时如果发现 robot errors，也会先调用 `recover_errors` 再重试。
 
 ## OpenVLA 数据质量检查
 

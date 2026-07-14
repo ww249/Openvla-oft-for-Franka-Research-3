@@ -18,6 +18,7 @@ target_link_libraries(safe_controls_common INTERFACE Franka::Franka)
 
 foreach(target
     read_state_once
+    recover_errors
     read_pose_once
     read_gripper_once
     gripper_homing

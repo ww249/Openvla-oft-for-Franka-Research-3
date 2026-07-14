@@ -12,6 +12,8 @@ from __future__ import annotations
 import argparse
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 
@@ -19,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ROBOT_HOST = "192.168.0.110"
 DEFAULT_INPUT_DEVICE = "/dev/input/by-path/platform-i8042-serio-0-event-kbd"
 VLA_REQUESTED_EXIT_CODE = 20
+SUDO_KEEPALIVE_SECONDS = 60.0
 
 
 def parse_args() -> argparse.Namespace:
@@ -32,6 +35,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--reset-config", type=Path, default=Path("safe_controls/config/franka_reset_default_q.txt"))
     parser.add_argument("--manual-record-root", type=Path, default=Path("datasets/live"))
     parser.add_argument("--vla-record-root", type=Path, default=Path("robot_runtime/test_runs/hybrid_vla"))
+    parser.add_argument("--record-every-step", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--remote-checkpoint", default="easy50000")
     parser.add_argument("--local-port", type=int, default=18778)
     parser.add_argument("--server-url", default=None)
@@ -40,8 +44,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-steps", type=int, default=120)
     parser.add_argument("--max-velocity-trans", type=float, default=None)
     parser.add_argument("--max-delta-trans", type=float, default=0.0045)
+    parser.add_argument("--action-scale", type=float, default=1.0)
     parser.add_argument("--replan-steps", type=int, default=2)
     parser.add_argument("--camera-warmup-seconds", type=float, default=3.0)
+    parser.add_argument("--executor-max-runtime", type=float, default=1200.0)
     parser.add_argument("--temporal-mode", choices=["latest", "open_loop", "temporal_ensemble"], default="temporal_ensemble")
     parser.add_argument("--ensemble-decay", type=float, default=0.6)
     parser.add_argument("--gripper-open-confirm-steps", type=int, default=0, help=argparse.SUPPRESS)
@@ -58,6 +64,7 @@ def build_required_binaries() -> None:
         ROOT / "safe_controls" / "build" / "keyboard_cartesian_velocity",
         ROOT / "safe_controls" / "build" / "policy_cartesian_velocity_stream",
         ROOT / "safe_controls" / "build" / "reset_to_default_pose",
+        ROOT / "safe_controls" / "build" / "recover_errors",
     ]
     if all(path.exists() for path in needed):
         return
@@ -77,9 +84,35 @@ def build_required_binaries() -> None:
         cwd=ROOT,
         check=True,
     )
+    subprocess.run(
+        ["cmake", "--build", "safe_controls/build", "--target", "recover_errors", "-j2"],
+        cwd=ROOT,
+        check=True,
+    )
+
+
+def refresh_sudo(args: argparse.Namespace) -> None:
+    if args.skip_sudo_v:
+        return
+    subprocess.run(["sudo", "-v"], check=True)
+
+
+def start_sudo_keepalive(args: argparse.Namespace) -> threading.Event:
+    stop_event = threading.Event()
+    if args.skip_sudo_v:
+        return stop_event
+
+    def keepalive() -> None:
+        while not stop_event.wait(SUDO_KEEPALIVE_SECONDS):
+            subprocess.run(["sudo", "-n", "-v"], cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    thread = threading.Thread(target=keepalive, name="sudo-keepalive", daemon=True)
+    thread.start()
+    return stop_event
 
 
 def run_manual(args: argparse.Namespace) -> int:
+    refresh_sudo(args)
     args.state_jsonl.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         "sudo",
@@ -114,10 +147,14 @@ def run_vla(args: argparse.Namespace) -> int:
         str(args.max_steps),
         "--max-delta-trans",
         f"{args.max_delta_trans:g}",
+        "--action-scale",
+        f"{args.action_scale:g}",
         "--replan-steps",
         str(args.replan_steps),
         "--camera-warmup-seconds",
         f"{args.camera_warmup_seconds:g}",
+        "--executor-max-runtime",
+        f"{args.executor_max_runtime:g}",
         "--temporal-mode",
         args.temporal_mode,
         "--ensemble-decay",
@@ -128,6 +165,10 @@ def run_vla(args: argparse.Namespace) -> int:
         "--record-root",
         str(args.vla_record_root),
     ]
+    if args.record_every_step:
+        cmd.append("--record-every-step")
+    else:
+        cmd.append("--no-record-every-step")
     if args.max_velocity_trans is not None:
         cmd.extend(["--max-velocity-trans", f"{args.max_velocity_trans:g}"])
     if not args.start_remote_server:
@@ -147,6 +188,7 @@ def run_vla(args: argparse.Namespace) -> int:
 
 
 def run_reset(args: argparse.Namespace) -> int:
+    refresh_sudo(args)
     cmd = [
         "sudo",
         "-n",
@@ -161,6 +203,19 @@ def run_reset(args: argparse.Namespace) -> int:
     return subprocess.run(cmd, cwd=ROOT, input="Y\n", text=True).returncode
 
 
+def run_recovery(args: argparse.Namespace) -> int:
+    refresh_sudo(args)
+    cmd = [
+        "sudo",
+        "-n",
+        str(ROOT / "safe_controls" / "build" / "recover_errors"),
+        args.robot_host,
+    ]
+    print("\n恢复 Franka Reflex/Error 状态")
+    print("$ " + " ".join(cmd), flush=True)
+    return subprocess.run(cmd, cwd=ROOT).returncode
+
+
 def ask_reset_after_manual_failure(code: int) -> bool:
     if not sys.stdin.isatty():
         return False
@@ -173,33 +228,42 @@ def ask_reset_after_manual_failure(code: int) -> bool:
 def main() -> None:
     args = parse_args()
     build_required_binaries()
-    if not args.skip_sudo_v:
-        subprocess.run(["sudo", "-v"], check=True)
-    while True:
-        code = run_manual(args)
-        if code == VLA_REQUESTED_EXIT_CODE:
-            vla_code = run_vla(args)
-            if vla_code == 0:
-                print("VLA finished; returning to manual mode.", flush=True)
-            else:
-                print(
-                    f"VLA exited with code {vla_code}; returning to manual mode. "
-                    "如果日志是 SSH banner/tunnel 错误，优先检查服务器或改用已建立的本地 tunnel。",
-                    flush=True,
-                )
-            continue
-        if code == 0:
-            print("Manual control exited.", flush=True)
-            return
-        if ask_reset_after_manual_failure(code):
-            reset_code = run_reset(args)
-            if reset_code == 0:
-                print("Reset finished; retrying manual mode.", flush=True)
+    refresh_sudo(args)
+    sudo_stop = start_sudo_keepalive(args)
+    try:
+        while True:
+            code = run_manual(args)
+            if code == VLA_REQUESTED_EXIT_CODE:
+                vla_code = run_vla(args)
+                if vla_code == 0:
+                    print("VLA finished; returning to manual mode.", flush=True)
+                else:
+                    print(
+                        f"VLA exited with code {vla_code}; returning to manual mode. "
+                        "如果日志是 SSH banner/tunnel 错误，优先检查服务器或改用已建立的本地 tunnel。",
+                        flush=True,
+                    )
                 continue
-            print(f"Reset failed with code {reset_code}.", flush=True)
-            raise SystemExit(reset_code)
-        print(f"Manual control exited with code {code}.", flush=True)
-        raise SystemExit(code)
+            if code == 0:
+                print("Manual control exited.", flush=True)
+                return
+            if ask_reset_after_manual_failure(code):
+                reset_code = run_reset(args)
+                if reset_code == 0:
+                    print("Reset finished; retrying manual mode.", flush=True)
+                    continue
+                print(f"Reset failed with code {reset_code}.", flush=True)
+                raise SystemExit(reset_code)
+            if code == 2:
+                recovery_code = run_recovery(args)
+                if recovery_code == 0:
+                    print("Recovery finished; retrying manual mode.", flush=True)
+                    continue
+                print(f"Recovery failed with code {recovery_code}.", flush=True)
+            print(f"Manual control exited with code {code}.", flush=True)
+            raise SystemExit(code)
+    finally:
+        sudo_stop.set()
 
 
 if __name__ == "__main__":

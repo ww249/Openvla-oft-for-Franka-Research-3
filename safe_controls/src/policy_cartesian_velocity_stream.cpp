@@ -201,68 +201,79 @@ int main(int argc, char** argv) {
     std::array<double, 6> command{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
     double elapsed = 0.0;
     double last_gripper_command = 0.0;
-    robot.control([&](const franka::RobotState& state,
-                      franka::Duration period) -> franka::CartesianVelocities {
-      elapsed += period.toSec();
-      if (safe_controls::stateHasErrors(state) || elapsed >= max_runtime) {
-        keep_running.store(false);
-      }
-
-      std::array<double, 6> desired{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
-      const bool fresh = monotonicMilliseconds() - last_command_ms.load() <= kWatchdogMs;
-      if (keep_running.load() && fresh) {
-        for (size_t i = 0; i < desired.size(); ++i) {
-          desired[i] = target[i].load();
+    try {
+      robot.control([&](const franka::RobotState& state,
+                        franka::Duration period) -> franka::CartesianVelocities {
+        elapsed += period.toSec();
+        if (safe_controls::stateHasErrors(state) || elapsed >= max_runtime) {
+          keep_running.store(false);
         }
-      }
 
-      const double requested_gripper = fresh ? target[6].load() : 0.0;
-      if (requested_gripper != 0.0 && requested_gripper != last_gripper_command &&
-          !gripper_busy.exchange(true)) {
-        if (gripper_thread.joinable()) {
-          gripper_thread.join();
-        }
-        gripper_action.store(requested_gripper);
-        gripper_thread = std::thread([&, requested_gripper]() {
-          try {
-            if (requested_gripper > 0.0) {
-              runGripperOpen(gripper, gripper_width, gripper_grasped);
-            } else {
-              runGripperGrasp(gripper, gripper_width, gripper_grasped);
-            }
-          } catch (const std::exception& e) {
-            std::cerr << "gripper command failed: " << e.what() << "\n";
+        std::array<double, 6> desired{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+        const bool fresh = monotonicMilliseconds() - last_command_ms.load() <= kWatchdogMs;
+        if (keep_running.load() && fresh) {
+          for (size_t i = 0; i < desired.size(); ++i) {
+            desired[i] = target[i].load();
           }
-          gripper_action.store(0.0);
-          gripper_busy.store(false);
+        }
+
+        const double requested_gripper = fresh ? target[6].load() : 0.0;
+        if (requested_gripper != 0.0 && requested_gripper != last_gripper_command &&
+            !gripper_busy.exchange(true)) {
+          if (gripper_thread.joinable()) {
+            gripper_thread.join();
+          }
+          gripper_action.store(requested_gripper);
+          gripper_thread = std::thread([&, requested_gripper]() {
+            try {
+              if (requested_gripper > 0.0) {
+                runGripperOpen(gripper, gripper_width, gripper_grasped);
+              } else {
+                runGripperGrasp(gripper, gripper_width, gripper_grasped);
+              }
+            } catch (const std::exception& e) {
+              std::cerr << "gripper command failed: " << e.what() << "\n";
+            }
+            gripper_action.store(0.0);
+            gripper_busy.store(false);
+          });
+        }
+        last_gripper_command = requested_gripper;
+
+        for (size_t i = 0; i < 3; ++i) {
+          const double max_delta = kMaxLinearAcceleration * period.toSec();
+          command[i] += clamp(desired[i] - command[i], max_delta);
+        }
+        for (size_t i = 3; i < 6; ++i) {
+          const double max_delta = kMaxAngularAcceleration * period.toSec();
+          command[i] += clamp(desired[i] - command[i], max_delta);
+        }
+
+        state_writer.write(state,
+                           command,
+                           gripper_action.load(),
+                           gripper_width.load(),
+                           gripper_grasped.load(),
+                           period.toSec());
+
+        const bool stopped = std::all_of(command.begin(), command.end(), [](double value) {
+          return std::abs(value) < 1e-5;
         });
-      }
-      last_gripper_command = requested_gripper;
-
-      for (size_t i = 0; i < 3; ++i) {
-        const double max_delta = kMaxLinearAcceleration * period.toSec();
-        command[i] += clamp(desired[i] - command[i], max_delta);
-      }
-      for (size_t i = 3; i < 6; ++i) {
-        const double max_delta = kMaxAngularAcceleration * period.toSec();
-        command[i] += clamp(desired[i] - command[i], max_delta);
-      }
-
-      state_writer.write(state,
-                         command,
-                         gripper_action.load(),
-                         gripper_width.load(),
-                         gripper_grasped.load(),
-                         period.toSec());
-
-      const bool stopped = std::all_of(command.begin(), command.end(), [](double value) {
-        return std::abs(value) < 1e-5;
+        if (!keep_running.load() && stopped) {
+          return franka::MotionFinished(franka::CartesianVelocities(command));
+        }
+        return franka::CartesianVelocities(command);
       });
-      if (!keep_running.load() && stopped) {
-        return franka::MotionFinished(franka::CartesianVelocities(command));
+    } catch (...) {
+      keep_running.store(false);
+      if (gripper_thread.joinable()) {
+        gripper_thread.join();
       }
-      return franka::CartesianVelocities(command);
-    });
+      if (stdin_thread.joinable()) {
+        stdin_thread.detach();
+      }
+      throw;
+    }
 
     keep_running.store(false);
     if (stdin_thread.joinable()) {
@@ -274,6 +285,22 @@ int main(int argc, char** argv) {
     const franka::RobotState after = robot.readOnce();
     safe_controls::printCompactState(after);
     return safe_controls::stateHasErrors(after) ? 2 : 0;
+  } catch (const franka::ControlException& e) {
+    std::cerr << "libfranka control error: " << e.what() << "\n";
+    try {
+      franka::Robot recovery_robot(safe_controls::robotHostname(argc, argv),
+                                   franka::RealtimeConfig::kIgnore);
+      const franka::RobotState error_state = recovery_robot.readOnce();
+      safe_controls::printCompactState(error_state);
+      if (safe_controls::stateHasErrors(error_state)) {
+        std::cerr << "Attempting automatic error recovery.\n";
+        recovery_robot.automaticErrorRecovery();
+        safe_controls::printCompactState(recovery_robot.readOnce());
+      }
+    } catch (const std::exception& recovery_error) {
+      std::cerr << "automatic error recovery failed: " << recovery_error.what() << "\n";
+    }
+    return 1;
   } catch (const franka::Exception& e) {
     std::cerr << "libfranka error: " << e.what() << "\n";
     return 1;

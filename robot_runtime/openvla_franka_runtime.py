@@ -384,6 +384,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--rot-deadband", type=float, default=0.002)
     parser.add_argument("--gripper-deadband", type=float, default=0.2)
     parser.add_argument("--max-delta-trans", type=float, default=0.012)
+    parser.add_argument(
+        "--action-scale",
+        type=float,
+        default=1.0,
+        help="Scale dx/dy/dz after policy post-processing and before execution.",
+    )
     parser.add_argument("--max-delta-rot", type=float, default=0.06)
     parser.add_argument("--max-velocity-trans", type=float, default=0.12)
     parser.add_argument("--max-velocity-rot", type=float, default=0.45)
@@ -465,6 +471,7 @@ def main() -> None:
 
             planned_action = planner.next_action()
             action = planned_action.copy()
+            action[:3] *= args.action_scale
             velocity_action = post.action_to_velocity(action)
             executor.send_velocity(velocity_action)
             log_row = {
@@ -474,6 +481,7 @@ def main() -> None:
                 "temporal_mode": args.temporal_mode,
                 "planned_action_delta": planned_action.astype(float).tolist(),
                 "action_delta": action.astype(float).tolist(),
+                "action_scale": args.action_scale,
                 "velocity_command": velocity_action.astype(float).tolist(),
                 "gripper_command": gripper_label(float(action[6])),
                 "planned_gripper_command": gripper_label(float(planned_action[6])),
@@ -487,7 +495,7 @@ def main() -> None:
             print(
                 f"step {step:04d}: delta={np.round(action[:6], 5).tolist()} "
                 f"gripper={gripper_label(float(action[6]))} "
-                f"(direct from model/postprocess)"
+                f"(scale={args.action_scale:g}, direct gripper)"
             )
             elapsed = time.monotonic() - loop_start
             if elapsed < period:
