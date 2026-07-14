@@ -106,6 +106,7 @@ HTML = r"""<!doctype html>
         <input id="search" placeholder="搜索 episode / success" oninput="renderEpisodes()">
       </div>
       <div id="episodeSummary" class="summary"></div>
+      <div id="filterSummary" class="notice" style="padding:8px 12px;border-bottom:1px solid var(--line);"></div>
       <div id="episodes"></div>
     </aside>
     <section>
@@ -223,23 +224,28 @@ function renderEpisodes() {
   const q = document.getElementById('search').value.toLowerCase();
   const box = document.getElementById('episodes');
   box.innerHTML = '';
+  let visible = 0;
   for (const ep of episodes) {
-    const text = `${ep.id} ${ep.success} ${ep.task || ''}`.toLowerCase();
+    const text = `${ep.sequence || ''} ${ep.id} ${ep.success} ${ep.task || ''} ${ep.source || ''}`.toLowerCase();
     if (q && !text.includes(q)) continue;
+    visible++;
     const div = document.createElement('div');
     div.className = 'episode' + (current === ep.id ? ' active' : '');
     div.onclick = () => loadDetail(ep.id);
     div.innerHTML = `
-      <div class="id">${ep.id}</div>
+      <div class="id">#${ep.sequence || '-'} ${ep.id}</div>
       <div class="meta">
         <span class="tag ${ep.success === true ? 'ok' : ep.success === false ? 'bad' : 'warn'}">${ep.success === true ? '成功' : ep.success === false ? '失败' : '未知'}</span>
         <span class="tag ${ep.valid ? 'ok' : 'bad'}">${ep.valid ? 'bag有效' : '无metadata'}</span>
         <span class="tag ${ep.converted ? 'ok' : 'warn'}">${ep.converted ? '已转换' : '未转换'}</span>
+        <span class="tag">${ep.source === 'external' ? '移动硬盘' : '本地'}</span>
         <span>${fmt(ep.duration_s, 1)}s</span>
         <span>${humanBytes(ep.size_bytes)}</span>
       </div>`;
     box.appendChild(div);
   }
+  document.getElementById('filterSummary').textContent =
+    q ? `当前筛选显示 ${visible} / ${episodes.length} 条` : `当前显示全部 ${episodes.length} 条，编号按时间从早到晚排列`;
 }
 async function loadDetail(id) {
   current = id;
@@ -270,7 +276,7 @@ function resetMediaViewer() {
 }
 function renderDetail() {
   const ep = detail.episode;
-  document.getElementById('title').textContent = ep.id;
+  document.getElementById('title').textContent = `#${ep.sequence || '-'} ${ep.id}`;
   const success = document.getElementById('successTag');
   success.className = 'tag ' + (ep.success === true ? 'ok' : ep.success === false ? 'bad' : 'warn');
   success.textContent = ep.success === true ? '成功' : ep.success === false ? '失败' : '未知';
@@ -279,6 +285,7 @@ function renderDetail() {
   converted.textContent = detail.converted ? '已转换' : '未转换';
   const conv = detail.converted_summary || {};
   document.getElementById('stats').innerHTML =
+    stat('编号', `#${ep.sequence || '-'}`) +
     stat('Raw时长', `${fmt(ep.duration_s, 1)}s`) +
     stat('Raw大小', humanBytes(ep.size_bytes)) +
     stat('图像帧', ep.image_count || '-') +
@@ -287,7 +294,8 @@ function renderDetail() {
     stat('Resize策略', conv.image_resize || '-') +
     stat('Action维度', conv.action_len || '-') +
     stat('Proprio维度', conv.proprio_len || '-') +
-    stat('Chunk长度', conv.action_chunk_len || '-') +
+    stat('Chunk配置', conv.action_chunk_size || '-') +
+    stat('No-op裁剪', conv.noop_trim ? `${conv.noop_trim.start_steps || 0}/${conv.noop_trim.end_steps || 0}` : '-') +
     stat('缺Action', conv.missing_action ?? '-') +
     stat('缺Proprio', conv.missing_proprio ?? '-');
   renderTopics();
@@ -448,8 +456,37 @@ class BrowserState:
         self.root = root.resolve()
         self.rosbags = self.root / "datasets" / "rosbags"
         self.openvla = self.root / "datasets" / "openvla_intermediate"
+        self.external_root = Path("/media/ww/WIN_DATA/Datasets/openvla-for-franka3")
+        self.rosbag_roots = unique_existing_dirs(
+            [
+                self.rosbags,
+                self.external_root / "rosbags",
+            ]
+        )
+        self.openvla_roots = unique_existing_dirs(
+            [
+                self.external_root / "openvla_intermediate",
+                self.openvla,
+                self.root / "datasets" / "openvla_intermediate_no_noops_unsplit",
+            ]
+        )
         self.host = host
         self.port = port
+
+
+def unique_existing_dirs(paths: list[Path]) -> list[Path]:
+    result = []
+    seen = set()
+    for path in paths:
+        try:
+            resolved = path.expanduser().resolve()
+        except OSError:
+            continue
+        if resolved in seen or not resolved.exists() or not resolved.is_dir():
+            continue
+        seen.add(resolved)
+        result.append(resolved)
+    return result
 
 
 def read_json(path: Path, default: Any = None) -> Any:
@@ -466,7 +503,30 @@ def read_yaml(path: Path) -> Any:
         return None
 
 
-def human_episode_summary(state: BrowserState, bag_dir: Path) -> dict[str, Any]:
+def episode_sort_key(path: Path) -> tuple[str, float]:
+    parts = path.name.split("_")
+    if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+        return (parts[0] + parts[1], path.stat().st_mtime)
+    return ("99999999999999", path.stat().st_mtime)
+
+
+def openvla_dir_for_episode(state: BrowserState, episode_id: str) -> Path:
+    for root in state.openvla_roots:
+        candidate = root / episode_id
+        if candidate.exists():
+            return candidate
+    return state.openvla / episode_id
+
+
+def bag_dir_for_episode(state: BrowserState, episode_id: str) -> Path:
+    for root in state.rosbag_roots:
+        candidate = root / episode_id
+        if candidate.exists():
+            return candidate
+    return state.rosbags / episode_id
+
+
+def human_episode_summary(state: BrowserState, bag_dir: Path, sequence: int | None = None) -> dict[str, Any]:
     episode_id = bag_dir.name
     metadata = read_json(bag_dir / "metadata.json", {}) or {}
     info = read_yaml(bag_dir / "metadata.yaml")
@@ -474,12 +534,14 @@ def human_episode_summary(state: BrowserState, bag_dir: Path) -> dict[str, Any]:
     duration_s = float(bag_info.get("duration", {}).get("nanoseconds", 0)) / 1e9
     topics = topic_summary(bag_dir)
     size_bytes = sum(path.stat().st_size for path in bag_dir.rglob("*") if path.is_file())
-    converted = (state.openvla / episode_id / "data.jsonl").exists()
-    converted_info = converted_summary(state.openvla / episode_id) if converted else None
+    openvla_dir = openvla_dir_for_episode(state, episode_id)
+    converted = (openvla_dir / "data.jsonl").exists()
+    converted_info = converted_summary(openvla_dir) if converted else None
     success = metadata.get("success")
     if success is None:
         success = ((metadata.get("summary") or {}).get("manifest") or {}).get("success")
     return {
+        "sequence": sequence,
         "id": episode_id,
         "task": metadata.get("instruction") or metadata.get("task_name") or "",
         "success": success,
@@ -489,6 +551,9 @@ def human_episode_summary(state: BrowserState, bag_dir: Path) -> dict[str, Any]:
         "duration_s": duration_s,
         "size_bytes": size_bytes,
         "image_count": int((topics.get("/camera/image_raw") or {}).get("count", 0)),
+        "bag_path": str(bag_dir),
+        "converted_path": str(openvla_dir) if converted else "",
+        "source": "external" if state.external_root in bag_dir.resolve().parents else "local",
     }
 
 
@@ -508,13 +573,14 @@ def topic_summary(bag_dir: Path) -> dict[str, dict[str, Any]]:
 
 
 def episode_dirs(state: BrowserState) -> list[Path]:
-    if not state.rosbags.exists():
-        return []
-    return sorted(
-        [path for path in state.rosbags.iterdir() if path.is_dir() and path.name.startswith("20")],
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
+    by_id: dict[str, Path] = {}
+    for root in state.rosbag_roots:
+        if not root.exists():
+            continue
+        for path in root.iterdir():
+            if path.is_dir() and path.name.startswith("20"):
+                by_id.setdefault(path.name, path)
+    return sorted(by_id.values(), key=episode_sort_key)
 
 
 def converted_rows(openvla_dir: Path, limit: int = 5000) -> list[dict[str, Any]]:
@@ -547,15 +613,16 @@ def converted_summary(openvla_dir: Path) -> dict[str, Any] | None:
         "image_resize": meta.get("image_resize", ""),
         "action_len": len(first.get("action", [])),
         "proprio_len": len(first.get("proprio", [])),
-        "action_chunk_len": len(first.get("action_chunk", [])),
+        "action_chunk_size": int(meta.get("action_chunk_size") or 0),
+        "noop_trim": meta.get("noop_trim") or {},
         "missing_action": skipped.get("missing_action", 0),
         "missing_proprio": skipped.get("missing_proprio", 0),
     }
 
 
 def validation_summary(state: BrowserState, episode_id: str) -> dict[str, Any]:
-    bag_dir = state.rosbags / episode_id
-    openvla_dir = state.openvla / episode_id
+    bag_dir = bag_dir_for_episode(state, episode_id)
+    openvla_dir = openvla_dir_for_episode(state, episode_id)
     topics = topic_summary(bag_dir)
     summary = human_episode_summary(state, bag_dir)
     converted = converted_summary(openvla_dir)
@@ -589,12 +656,12 @@ def validation_summary(state: BrowserState, episode_id: str) -> dict[str, Any]:
     add("ok" if 80.0 <= proprio_hz <= 120.0 else "warn", "Raw Proprio频率", f"{proprio_hz:.2f} Hz，目标 100 Hz")
 
     if converted is None:
-        add("warn", "OpenVLA转换", "尚未转换，点击“转换当前”后可检查 step/action/proprio/chunk")
+        add("warn", "OpenVLA转换", "尚未转换，点击“转换当前”后可检查 step/action/proprio/no-op裁剪")
     else:
         steps = int(converted.get("steps") or 0)
         action_len = int(converted.get("action_len") or 0)
         proprio_len = int(converted.get("proprio_len") or 0)
-        chunk_len = int(converted.get("action_chunk_len") or 0)
+        chunk_size = int(converted.get("action_chunk_size") or 0)
         missing_action = int(converted.get("missing_action") or 0)
         missing_proprio = int(converted.get("missing_proprio") or 0)
         metadata = read_json(openvla_dir / "metadata.json", {}) or {}
@@ -611,10 +678,16 @@ def validation_summary(state: BrowserState, episode_id: str) -> dict[str, Any]:
         )
         add("ok" if action_len == 7 else "bad", "Action维度", f"{action_len}，期望 7")
         add("ok" if proprio_len == 15 else "bad", "Proprio维度", f"{proprio_len}，期望 15")
-        add("ok" if chunk_len == 16 else "bad", "Action chunk", f"{chunk_len}，期望 16")
+        add("ok" if chunk_size == 16 else "bad", "Action chunk配置", f"{chunk_size}，期望 16，由OpenVLA-OFT dataloader构造")
         add("ok" if abs(target_hz - 10.0) <= 0.1 else "warn", "OpenVLA目标频率", f"{target_hz:.2f} Hz，期望 10 Hz")
         add("ok" if missing_ratio <= 0.02 else "warn", "缺失Action", f"{missing_action} 帧，占图像 {missing_ratio * 100:.2f}%")
         add("ok" if missing_proprio == 0 else "warn", "缺失Proprio", f"{missing_proprio} 帧")
+        trim = converted.get("noop_trim") or {}
+        add(
+            "ok",
+            "首尾no-op裁剪",
+            f"开头 {trim.get('start_steps', 0)} 帧 / {trim.get('start_sec', 0)} s，结尾 {trim.get('end_steps', 0)} 帧 / {trim.get('end_sec', 0)} s",
+        )
 
     rank = {"ok": 0, "warn": 1, "bad": 2}
     overall = max(checks, key=lambda item: rank[item["status"]])["status"] if checks else "warn"
@@ -635,6 +708,8 @@ def frame_rows(openvla_dir: Path) -> list[dict[str, Any]]:
 def safe_path(state: BrowserState, raw: str) -> Path:
     path = Path(raw).expanduser().resolve()
     allowed = [state.root.resolve(), Path("/tmp").resolve()]
+    allowed.extend(state.rosbag_roots)
+    allowed.extend(state.openvla_roots)
     if not any(path == base or base in path.parents for base in allowed):
         raise ValueError("path outside allowed roots")
     if not path.exists() or not path.is_file():
@@ -655,7 +730,7 @@ def run_command(command: str, cwd: Path) -> subprocess.CompletedProcess:
 
 
 def convert_episode(state: BrowserState, episode_id: str) -> dict[str, Any]:
-    bag_dir = state.rosbags / episode_id
+    bag_dir = bag_dir_for_episode(state, episode_id)
     if not (bag_dir / "metadata.yaml").exists():
         raise ValueError("episode has no metadata.yaml")
     state.openvla.mkdir(parents=True, exist_ok=True)
@@ -673,7 +748,7 @@ def convert_episode(state: BrowserState, episode_id: str) -> dict[str, Any]:
 
 
 def make_video(state: BrowserState, episode_id: str) -> dict[str, Any]:
-    openvla_dir = state.openvla / episode_id
+    openvla_dir = openvla_dir_for_episode(state, episode_id)
     if not (openvla_dir / "data.jsonl").exists():
         convert_episode(state, episode_id)
     video = openvla_dir / "replay.mp4"
@@ -737,9 +812,9 @@ def remove_episode_from_manifest(manifest: Path, episode_id: str) -> bool:
 def delete_episode(state: BrowserState, episode_id: str) -> dict[str, Any]:
     if "/" in episode_id or episode_id in {"", ".", ".."}:
         raise ValueError("invalid episode id")
-    bag_dir = state.rosbags / episode_id
-    openvla_dir = state.openvla / episode_id
-    log_path = state.rosbags / f"{episode_id}.rosbag.log"
+    bag_dir = bag_dir_for_episode(state, episode_id)
+    openvla_dir = openvla_dir_for_episode(state, episode_id)
+    log_path = bag_dir.parent / f"{episode_id}.rosbag.log"
     removed = []
 
     for path in [bag_dir, openvla_dir]:
@@ -753,7 +828,8 @@ def delete_episode(state: BrowserState, episode_id: str) -> dict[str, Any]:
         log_path.unlink()
         removed.append(str(log_path))
 
-    for manifest in [state.rosbags / "episodes.jsonl", state.openvla / "episodes.jsonl"]:
+    manifests = [root / "episodes.jsonl" for root in state.rosbag_roots + state.openvla_roots]
+    for manifest in manifests:
         if remove_episode_from_manifest(manifest, episode_id):
             removed.append(str(manifest) + " entry")
     return {"removed": removed}
@@ -823,20 +899,25 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error_json(exc, status=500)
 
     def handle_episodes(self) -> None:
-        episodes = [human_episode_summary(self.state, path) for path in episode_dirs(self.state)]
+        episodes = [
+            human_episode_summary(self.state, path, sequence=index)
+            for index, path in enumerate(episode_dirs(self.state), start=1)
+        ]
         self.send_json({"episodes": episodes})
 
     def handle_episode(self, episode_id: str) -> None:
-        bag_dir = self.state.rosbags / episode_id
+        dirs = episode_dirs(self.state)
+        sequence_by_id = {path.name: index for index, path in enumerate(dirs, start=1)}
+        bag_dir = bag_dir_for_episode(self.state, episode_id)
         if not bag_dir.exists():
             raise FileNotFoundError(episode_id)
-        summary = human_episode_summary(self.state, bag_dir)
+        summary = human_episode_summary(self.state, bag_dir, sequence=sequence_by_id.get(episode_id))
         topics = topic_summary(bag_dir)
         metadata = read_json(bag_dir / "metadata.json", {}) or {}
-        openvla_dir = self.state.openvla / episode_id
+        openvla_dir = openvla_dir_for_episode(self.state, episode_id)
         frames = frame_rows(openvla_dir)
         video = openvla_dir / "replay.mp4"
-        log_path = self.state.rosbags / f"{episode_id}.rosbag.log"
+        log_path = bag_dir.parent / f"{episode_id}.rosbag.log"
         log_text = ""
         if log_path.exists():
             try:

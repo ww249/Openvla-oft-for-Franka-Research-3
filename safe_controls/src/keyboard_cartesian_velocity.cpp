@@ -315,6 +315,7 @@ void printHelp(
             << "  g      grasp object and hold\n"
             << "  o      fully open gripper\n"
             << "  t      safe lift +Z by " << kSafeLiftDistance << " m\n"
+            << "  v      stop manual control and hand over to VLA policy\n"
             << "  p      stop Cartesian control, reset to default joint pose, then continue\n"
             << "  m      toggle latched multi-axis mode\n"
             << "  space  stop translation in latched mode\n"
@@ -695,6 +696,7 @@ int main(int argc, char** argv) {
     std::atomic<bool> keep_running{true};
     std::atomic<bool> running{true};
     std::atomic<bool> reset_requested{false};
+    std::atomic<bool> vla_requested{false};
     std::atomic<bool> carrying_object{false};
     std::atomic<bool> lift_requested{false};
     std::atomic<bool> latched_mode{false};
@@ -760,6 +762,11 @@ int main(int argc, char** argv) {
         if (key == 'q') {
           keep_running.store(false);
           running.store(false);
+        } else if (key == 'v') {
+          vla_requested.store(true);
+          keep_running.store(false);
+          running.store(false);
+          std::cout << "VLA handover requested; stopping manual Cartesian control first\n";
         } else if (key == 'p') {
           reset_requested.store(true);
           running.store(false);
@@ -839,6 +846,11 @@ int main(int argc, char** argv) {
       if (code == KEY_Q) {
         keep_running.store(false);
         running.store(false);
+      } else if (code == KEY_V) {
+        vla_requested.store(true);
+        keep_running.store(false);
+        running.store(false);
+        std::cout << "VLA handover requested; stopping manual Cartesian control first\n";
       } else if (code == KEY_P) {
         reset_requested.store(true);
         running.store(false);
@@ -1130,14 +1142,18 @@ int main(int argc, char** argv) {
     if (gripper_thread.joinable()) {
       gripper_thread.join();
     }
-    try {
-      std::cout << "Opening gripper before exit.\n";
-      runGripperOpen(gripper);
-      carrying_object.store(false);
-    } catch (const franka::Exception& e) {
-      std::cerr << "gripper open-before-exit libfranka error: " << e.what() << "\n";
-    } catch (const std::exception& e) {
-      std::cerr << "gripper open-before-exit error: " << e.what() << "\n";
+    if (!vla_requested.load()) {
+      try {
+        std::cout << "Opening gripper before exit.\n";
+        runGripperOpen(gripper);
+        carrying_object.store(false);
+      } catch (const franka::Exception& e) {
+        std::cerr << "gripper open-before-exit libfranka error: " << e.what() << "\n";
+      } catch (const std::exception& e) {
+        std::cerr << "gripper open-before-exit error: " << e.what() << "\n";
+      }
+    } else {
+      std::cout << "Keeping gripper state for VLA handover.\n";
     }
 
     const franka::RobotState after = robot.readOnce();
@@ -1148,6 +1164,9 @@ int main(int argc, char** argv) {
               << ", " << after.O_T_EE[14] << "] m\n";
     std::cout << "gripper width: " << gripper_after.width << " m, is_grasped: "
               << std::boolalpha << gripper_after.is_grasped << "\n";
+    if (vla_requested.load()) {
+      return 20;
+    }
     return safe_controls::stateHasErrors(after) ? 2 : 0;
   } catch (const franka::ControlException& e) {
     std::cerr << "libfranka control error: " << e.what() << "\n";

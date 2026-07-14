@@ -26,6 +26,7 @@ foreach(target
     tiny_joint_position
     keyboard_joint_pulse
     keyboard_cartesian_velocity
+    policy_cartesian_velocity_stream
     level_tool_z
     reset_to_default_pose
     tiny_joint_velocity_vector

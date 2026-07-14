@@ -33,8 +33,7 @@ class {class_name}(tfds.core.GeneratorBasedBuilder):
                         "proprio": tfds.features.Tensor(shape=(15,), dtype=np.float32),
                         "natural_language_instruction": tfds.features.Text(),
                     }}),
-                    "action": tfds.features.Tensor(shape=(16, 7), dtype=np.float32),
-                    "action_single": tfds.features.Tensor(shape=(7,), dtype=np.float32),
+                    "action": tfds.features.Tensor(shape=(7,), dtype=np.float32),
                     "discount": tfds.features.Scalar(dtype=np.float32),
                     "reward": tfds.features.Scalar(dtype=np.float32),
                     "is_first": tfds.features.Scalar(dtype=np.bool_),
@@ -75,7 +74,6 @@ class {class_name}(tfds.core.GeneratorBasedBuilder):
             steps = []
             for step_index, row in enumerate(rows):
                 image_path = episode_dir / row["image_path"]
-                action_chunk = row.get("action_chunk") or [row["action"] for _ in range(16)]
                 steps.append({{
                     "observation": {{
                         "image": str(image_path),
@@ -83,8 +81,7 @@ class {class_name}(tfds.core.GeneratorBasedBuilder):
                         "proprio": np.asarray(row["proprio"], dtype=np.float32),
                         "natural_language_instruction": row["instruction"],
                     }},
-                    "action": np.asarray(action_chunk, dtype=np.float32),
-                    "action_single": np.asarray(row["action"], dtype=np.float32),
+                    "action": np.asarray(row["action"], dtype=np.float32),
                     "discount": np.float32(1.0),
                     "reward": np.float32(1.0 if row.get("done") and row.get("success") else 0.0),
                     "is_first": step_index == 0,
@@ -128,7 +125,7 @@ def validate_intermediate(root: Path) -> list[dict]:
                 "success": bool(metadata.get("success", False)),
                 "action_len": len(first.get("action", [])),
                 "proprio_len": len(first.get("proprio", [])),
-                "action_chunk_len": len(first.get("action_chunk", [])),
+                "action_chunk_size": int(metadata.get("action_chunk_size", 0)),
                 "image_size": metadata.get("image_size") or [],
             }
         )
@@ -150,12 +147,12 @@ def write_builder(args: argparse.Namespace) -> dict:
         for item in episodes
         if item["action_len"] != 7
         or item["proprio_len"] != 15
-        or item["action_chunk_len"] != args.action_chunk_size
+        or item["action_chunk_size"] != args.action_chunk_size
         or item["image_size"] != [224, 224]
     ]
     if bad:
         raise SystemExit(
-            f"some episodes do not match image=224x224/action=7/proprio=15/chunk={args.action_chunk_size}: {bad[:3]}"
+            f"some episodes do not match image=224x224/action=7/proprio=15/chunk_size={args.action_chunk_size}: {bad[:3]}"
         )
 
     builder_name = f"{dataset_name}_dataset_builder.py"
@@ -175,7 +172,8 @@ def write_builder(args: argparse.Namespace) -> dict:
         "episodes": episodes,
         "num_episodes": len(episodes),
         "num_steps": sum(item["steps"] for item in episodes),
-        "action_shape": [args.action_chunk_size, 7],
+        "action_shape": [7],
+        "action_chunk_size": args.action_chunk_size,
         "proprio_shape": [15],
         "image_shape": [224, 224, 3],
         "instruction": args.instruction,
@@ -203,8 +201,8 @@ def write_builder(args: argparse.Namespace) -> dict:
 
             - `observation.image`: 224 x 224 RGB image
             - `observation.state` / `observation.proprio`: 15 floats
-            - `action`: `{args.action_chunk_size} x 7` action chunk
-            - `action_single`: current 7D action
+            - `action`: current 7D action
+            - action chunks are constructed by the OpenVLA-OFT dataloader with chunk size `{args.action_chunk_size}`
             - `observation.natural_language_instruction`: task instruction
             """
         ),

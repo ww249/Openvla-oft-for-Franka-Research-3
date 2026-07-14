@@ -3,6 +3,7 @@ import argparse
 import io
 import json
 import math
+import shutil
 from bisect import bisect_left
 from pathlib import Path
 from typing import Any
@@ -200,6 +201,50 @@ def action_from_payload(payload: dict, step_dt: float) -> list[float]:
     return values
 
 
+def action_is_noop(action: list[float], linear_eps: float, angular_eps: float, gripper_eps: float) -> bool:
+    if len(action) != 7:
+        return True
+    linear = max(abs(value) for value in action[:3])
+    angular = max(abs(value) for value in action[3:6])
+    gripper = abs(action[6])
+    return linear <= linear_eps and angular <= angular_eps and gripper <= gripper_eps
+
+
+def trim_noop_edges(rows: list[dict], args: argparse.Namespace) -> tuple[list[dict], dict]:
+    if not rows:
+        return rows, {"start_steps": 0, "end_steps": 0, "start_sec": 0.0, "end_sec": 0.0}
+    first = 0
+    last = len(rows) - 1
+    while first <= last and action_is_noop(
+        rows[first].get("action", []),
+        args.noop_linear_eps,
+        args.noop_angular_eps,
+        args.noop_gripper_eps,
+    ):
+        first += 1
+    while last >= first and action_is_noop(
+        rows[last].get("action", []),
+        args.noop_linear_eps,
+        args.noop_angular_eps,
+        args.noop_gripper_eps,
+    ):
+        last -= 1
+    trimmed = rows[first : last + 1] if first <= last else []
+    start_sec = 0.0
+    end_sec = 0.0
+    if rows and trimmed:
+        start_sec = max(0.0, float(trimmed[0]["timestamp"]) - float(rows[0]["timestamp"]))
+        end_sec = max(0.0, float(rows[-1]["timestamp"]) - float(trimmed[-1]["timestamp"]))
+    elif len(rows) > 1:
+        start_sec = float(rows[-1]["timestamp"]) - float(rows[0]["timestamp"])
+    return trimmed, {
+        "start_steps": first,
+        "end_steps": len(rows) - last - 1,
+        "start_sec": round(start_sec, 6),
+        "end_sec": round(end_sec, 6),
+    }
+
+
 def cartesian_velocity_from_payload(payload: dict) -> list[float]:
     velocity = payload.get("cartesian_velocity") or payload.get("cartesian_velocity_command") or []
     if not velocity:
@@ -231,21 +276,6 @@ def proprio_from_robot_and_gripper(robot_payload: dict, gripper_payload: dict) -
 
 def write_metadata(path: Path, metadata: dict) -> None:
     path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-
-def add_action_chunks(rows: list[dict], chunk_size: int) -> None:
-    if not rows:
-        return
-    last_action = rows[-1].get("action", [])
-    for index, row in enumerate(rows):
-        chunk = []
-        for offset in range(chunk_size):
-            source_index = index + offset
-            if source_index < len(rows):
-                chunk.append(rows[source_index].get("action", []))
-            else:
-                chunk.append(last_action)
-        row["action_chunk"] = chunk
 
 
 def median_image_dt(images: list[tuple[float, Any]], fallback: float) -> float:
@@ -295,6 +325,8 @@ def convert_episode(args: argparse.Namespace, bag_dir: Path, manifest_row: dict 
     episode_id = bag_dir.name
     out_dir = args.output_dir.expanduser().resolve() / episode_id
     image_dir = out_dir / "images"
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
     image_dir.mkdir(parents=True, exist_ok=True)
 
     task = (
@@ -304,11 +336,11 @@ def convert_episode(args: argparse.Namespace, bag_dir: Path, manifest_row: dict 
     )
     success = bool((manifest_row or {}).get("success", False))
     rows = []
-    skipped = {"missing_action": 0, "missing_proprio": 0, "bad_image": 0}
+    skipped = {"missing_action": 0, "bad_action": 0, "missing_proprio": 0, "bad_image": 0}
 
     for image_stamp, image_msg in images:
-        action_match = nearest(actions, image_stamp, args.max_sync_dt)
-        proprio_match = nearest(proprios, image_stamp, args.max_sync_dt)
+        action_match = nearest(actions, image_stamp, args.action_sync_dt)
+        proprio_match = nearest(proprios, image_stamp, args.proprio_sync_dt)
         if action_match is None:
             skipped["missing_action"] += 1
             continue
@@ -320,11 +352,13 @@ def convert_episode(args: argparse.Namespace, bag_dir: Path, manifest_row: dict 
         bgr = preprocess_image_for_training(bgr, args)
 
         step_id = len(rows)
-        image_name = f"{step_id:06d}.jpg"
-        cv2.imwrite(str(image_dir / image_name), bgr, [int(cv2.IMWRITE_JPEG_QUALITY), args.jpeg_quality])
         action_stamp, action_payload = action_match
-        robot_match = nearest(robot_states, image_stamp, args.max_sync_dt)
-        gripper_match = nearest(gripper_states, image_stamp, args.max_sync_dt)
+        action = action_from_payload(action_payload, step_dt)
+        if len(action) != 7:
+            skipped["bad_action"] += 1
+            continue
+        robot_match = nearest(robot_states, image_stamp, args.proprio_sync_dt)
+        gripper_match = nearest(gripper_states, image_stamp, args.proprio_sync_dt)
         if proprio_match is not None:
             proprio_stamp, proprio_payload = proprio_match
             proprio = proprio_from_payload(proprio_payload)
@@ -343,10 +377,10 @@ def convert_episode(args: argparse.Namespace, bag_dir: Path, manifest_row: dict 
         row = {
             "step_id": step_id,
             "timestamp": image_stamp,
-            "image_path": f"images/{image_name}",
+            "image_path": "",
             "instruction": task,
             "proprio": proprio,
-            "action": action_from_payload(action_payload, step_dt),
+            "action": action,
             "cartesian_velocity_command": cartesian_velocity_from_payload(action_payload),
             "done": False,
             "success": success,
@@ -362,11 +396,23 @@ def convert_episode(args: argparse.Namespace, bag_dir: Path, manifest_row: dict 
             row["ee_pose"] = robot_payload.get("ee_pose", {})
         if gripper_match is not None:
             row["gripper_state"] = gripper_match[1]
+        row["_bgr"] = bgr
         rows.append(row)
 
+    rows_before_trim = len(rows)
+    rows, trim = trim_noop_edges(rows, args)
+    if len(rows) < args.action_chunk_size + 1:
+        skipped["too_short_after_trim"] = len(rows)
+        rows = []
+
+    for step_id, row in enumerate(rows):
+        image_name = f"{step_id:06d}.jpg"
+        cv2.imwrite(str(image_dir / image_name), row.pop("_bgr"), [int(cv2.IMWRITE_JPEG_QUALITY), args.jpeg_quality])
+        row["step_id"] = step_id
+        row["image_path"] = f"images/{image_name}"
+        row["done"] = False
     if rows:
         rows[-1]["done"] = True
-    add_action_chunks(rows, args.action_chunk_size)
 
     with (out_dir / "data.jsonl").open("w", encoding="utf-8") as stream:
         for row in rows:
@@ -394,6 +440,7 @@ def convert_episode(args: argparse.Namespace, bag_dir: Path, manifest_row: dict 
         "action_coordinate_frame": "franka_base",
         "action_frame_id": "fr3_link0",
         "action_chunk_size": args.action_chunk_size,
+        "action_chunk_source": "constructed by OpenVLA-OFT dataloader from per-step action",
         "action_source": "cartesian velocity command integrated over one image step",
         "action_dt_s": step_dt,
         "raw_cartesian_velocity_layout": ["vx", "vy", "vz", "wx", "wy", "wz"],
@@ -417,7 +464,11 @@ def convert_episode(args: argparse.Namespace, bag_dir: Path, manifest_row: dict 
             "gripper_width",
         ],
         "gripper_action_convention": "1=open, -1=close, 0=no-op",
-        "max_sync_dt_s": args.max_sync_dt,
+        "image_downsample_hz": args.target_hz,
+        "action_sync_dt_s": args.action_sync_dt,
+        "proprio_sync_dt_s": args.proprio_sync_dt,
+        "noop_trim": trim,
+        "num_steps_before_noop_trim": rows_before_trim,
         "skipped": skipped,
         "manifest": manifest_row or {},
     }
@@ -442,9 +493,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--proprio-topic", default="/franka/proprio_json")
     parser.add_argument("--robot-state-topic", default="/franka/robot_state_json")
     parser.add_argument("--gripper-state-topic", default="/franka/gripper_state_json")
-    parser.add_argument("--max-sync-dt", type=float, default=0.15)
+    parser.add_argument("--action-sync-dt", type=float, default=0.06)
+    parser.add_argument("--proprio-sync-dt", type=float, default=0.03)
     parser.add_argument("--target-hz", type=float, default=10.0)
     parser.add_argument("--action-chunk-size", type=int, default=16)
+    parser.add_argument("--noop-linear-eps", type=float, default=1e-6)
+    parser.add_argument("--noop-angular-eps", type=float, default=1e-6)
+    parser.add_argument("--noop-gripper-eps", type=float, default=1e-6)
     parser.add_argument("--image-size", type=int, default=224)
     parser.add_argument("--resize-strategy", choices=["openvla-oft", "direct"], default="openvla-oft")
     parser.add_argument("--no-center-crop", action="store_false", dest="center_crop")

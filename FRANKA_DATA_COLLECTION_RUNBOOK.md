@@ -797,6 +797,139 @@ UI 只读取 datasets/rosbags 和 datasets/openvla_intermediate
 python3 scripts/franka_data_browser.py --port 7861
 ```
 
+## OpenVLA 实机测试命令
+
+下面这组命令用于运行已经训练好的 OpenVLA-OFT 策略控制真实 Franka。运行前确认 Franka Desk Ready、FCI active、工作空间清空、急停可触达。
+
+### 手动控制中途切到 VLA
+
+如果想保留原来的 `w/a/s/d/r/f/g/o/p` 等键盘控制，并在某个中间状态让 VLA 接管，使用混合启动器：
+
+```bash
+cd ~/Codes/Franka
+export FRANKA_VLA_SSH_PASSWORD='KCmoUOCHPYdC'
+sudo -v
+
+python3 robot_runtime/franka_keyboard_vla_hybrid.py \
+  --remote-checkpoint easy50000 \
+  --local-port 18778 \
+  --max-velocity-trans 0.025 \
+  --max-delta-trans 0.0045 \
+  --temporal-mode temporal_ensemble \
+  --replan-steps 4 \
+  --max-steps 120
+```
+
+操作方式：
+
+```text
+手动模式：
+  w/s  -X/+X      a/d  -Y/+Y      r/f  +Z/-Z
+  j/l  旋转夹爪    g    抓取       o    打开夹爪
+  p    恢复默认位姿
+  v    从当前位置切到 VLA 接管
+  q    退出
+
+VLA 模式：
+  q    停止 VLA；停止后会自动回到手动模式
+```
+
+这条路径不会在按 `v` 时打开夹爪；它会保留当前夹爪状态，把当前相机画面和 proprio 发给服务器策略。
+
+`--temporal-mode temporal_ensemble` 会把多个历史 action chunk 对当前 step 的预测做指数加权平均，减少单个 chunk 下移动作过冲。若要专门验证完整 chunk 后半段是否包含 stop / close / lift / open，可以临时改成：
+
+```bash
+--temporal-mode open_loop \
+--replan-steps 16
+```
+
+### 终端交互运行
+
+下面是与采集/训练时间尺度对齐的版本，带测试记录保存。采集时末端线速度约 `0.045 m/s`，OpenVLA action 是 10 Hz 下的单步 delta，所以这里使用 `0.0045 m/step` 和 `0.045 m/s`：
+
+```bash
+cd ~/Codes/Franka
+export FRANKA_VLA_SSH_PASSWORD='KCmoUOCHPYdC'
+sudo -v
+
+python3 robot_runtime/franka_vla_interactive.py \
+  --remote-checkpoint easy50000 \
+  --no-start-remote-server \
+  --local-port 18778 \
+  --max-velocity-trans 0.045 \
+  --max-delta-trans 0.0045 \
+  --temporal-mode temporal_ensemble \
+  --replan-steps 4 \
+  --record-root robot_runtime/test_runs/manual_cli
+```
+
+进入菜单后输入：
+
+```text
+r  恢复默认位姿
+s  开始 VLA
+q  停止/退出
+```
+
+测试记录保存到：
+
+```text
+robot_runtime/test_runs/manual_cli
+```
+
+如果需要低速安全调试，可以临时改成下面两个参数。但这会截断模型输出的单步位移，轨迹长度和时序不再与训练数据完全一致，不能用来判断模型真实效果：
+
+```bash
+--max-velocity-trans 0.025 \
+--max-delta-trans 0.0025
+```
+
+测试记录默认保存每个 10 Hz 控制步的相机图、策略输入图、proprio、action delta、velocity command 和 action chunk。若任务异常退出，会额外写入 `end_status.json`，说明退出原因和最后成功发送命令的 step。
+
+### Web UI 运行
+
+Web UI 支持按钮执行 `r/s/q`，并可以选择是否保存测试记录、回放每帧图像和 action chunk、删除历史记录：
+
+```bash
+cd ~/Codes/Franka
+export FRANKA_VLA_SSH_PASSWORD='KCmoUOCHPYdC'
+sudo -v
+
+python3 robot_runtime/franka_vla_web_ui.py
+```
+
+浏览器打开：
+
+```text
+http://127.0.0.1:8088
+```
+
+UI 操作顺序：
+
+```text
+1. 勾选或取消 “保存本次测试记录”
+2. 点击 “启动连接”
+3. 点击 “r 恢复默认位姿”
+4. 点击 “开始录制 / 开始 VLA”
+5. 点击 “结束录制 / 停止 VLA”
+```
+
+UI 测试记录默认保存到：
+
+```text
+robot_runtime/test_runs/web_ui
+```
+
+每条记录包含：
+
+```text
+frames/              原始相机图和发给策略的 224x224 图
+observations.jsonl   每次请求策略时的图像路径和 proprio
+chunks.jsonl         每次策略返回的 raw/processed 16x7 action chunk
+steps.jsonl          每个执行 step 的 action、velocity、chunk_id
+manifest.json        本次测试参数
+```
+
 ## OpenVLA 数据质量检查
 
 每采完一批数据，至少检查下面这些项：

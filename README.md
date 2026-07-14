@@ -119,3 +119,38 @@ ros2_ws/log/
 ```
 
 `.gitignore` 已经排除这些目录。
+ww@ONEWAY:~/Codes/Franka$ cd ~/Codes/Franka
+  export FRANKA_VLA_SSH_PASSWORD='KCmoUOCHPYdC'
+  sudo -v
+
+  python3 robot_runtime/franka_vla_interactive.py \
+    --remote-checkpoint easy50000 \
+    --no-start-remote-server \
+    --local-port 18778 \
+    --record-root robot_runtime/test_runs/manual_cli
+
+
+    ww@ONEWAY:~/Codes/Franka$ cd ~/Codes/Franka
+  export FRANKA_VLA_SSH_PASSWORD='KCmoUOCHPYdC'
+  sudo -v
+
+  python3 robot_runtime/franka_vla_interactive.py \
+    --remote-checkpoint easy50000 \
+    --no-start-remote-server \
+    --local-port 18778 \
+    --max-velocity-trans 0.025 \
+    --max-delta-trans 0.0025 \
+    --record-root robot_runtime/test_runs/manual_cli
+
+
+
+
+    cd ~/Codes/Franka
+  export FRANKA_VLA_SSH_PASSWORD='KCmoUOCHPYdC'
+  sudo -v
+
+  python3 robot_runtime/franka_keyboard_vla_hybrid.py \
+    --remote-checkpoint easy50000 \
+    --local-port 18778 \
+    --replan-steps 16 \
+    --max-steps 120
